@@ -23,10 +23,11 @@
 - **A. 长时间未反弹**：持仓满 ``min_hold_days``（默认 30 个交易日）后，收盘价
   **同时**低于 MA60 与入场参考价（入场日收盘价）→ 退出；
 - **B. 高位动量转弱**：``EMA3(MFI) ≥ mfi_ema_high``（默认 65），且其
-  ``mfi_ema_diff_lookback``（默认 3）日差值 **未负**（≥ 0），同时收盘价跌破 MA20
+  ``mfi_ema_diff_lookback``（默认 3）日差值 **为负**（< 0），同时收盘价跌破 MA20
   → 退出。
 
-纯日线频率，信号在当日收盘价成交；指标暖机期不足时不产生信号，不存在未来函数。
+纯日线频率，**T+1 成交**：信号在当日收盘后生成，于下一个交易日收盘执行；
+指标暖机期不足时不产生信号，不存在未来函数。
 
 示例：
 
@@ -127,11 +128,11 @@ class CoalEtfMfiTrendParams(BaseModel):
     mfi_ema_diff_lookback: int = Field(
         3, ge=1, le=20, description="共同失效规则 B 的 EMA(MFI) 差值间隔（默认 3 日）"
     )
-    mfi_ema_diff_min: float = Field(
+    mfi_ema_diff_max: float = Field(
         0.0,
         ge=-100.0,
         le=100.0,
-        description="共同失效规则 B 的 EMA(MFI) 差值下限（默认 0，即「未负」）",
+        description="共同失效规则 B 的 EMA(MFI) 差值上限（须小于该值，默认 0 即差值为负）",
     )
 
 
@@ -221,76 +222,96 @@ def _compute_signals(
     entry_price = np.nan
     entry_source = ""
     highest_close = np.nan
+    # T+1：当日收盘生成决策，下一交易日收盘执行。
+    pending_action = 0
+    pending_source = ""
 
     for i in range(n):
-        if holding:
-            held_days += 1
-            if np.isfinite(close[i]):
-                highest_close = (
-                    close[i] if not np.isfinite(highest_close)
-                    else max(highest_close, close[i])
-                )
+        entered_today = False
+        executed = False
+        # 1) 在今日收盘执行昨日决策，并写入当日成交信号。
+        if pending_action == 1 and not holding:
+            holding = True
+            held_days = 0
+            entry_price = close[i]
+            entry_source = pending_source
+            highest_close = close[i]
+            signal[i] = 1
+            entered_today = True
+            executed = True
+        elif pending_action == -1 and holding:
+            holding = False
+            held_days = 0
+            entry_price = np.nan
+            entry_source = ""
+            highest_close = np.nan
+            signal[i] = -1
+            executed = True
+        pending_action = 0
+        pending_source = ""
 
-            exitt = False
-            # 按入场来源的基本退出规则。
-            if entry_source == "oversold":
-                if np.isfinite(mfi[i]) and mfi[i] >= params.mfi_overbought:
-                    exitt = True
-            elif entry_source == "trend":
-                if np.isfinite(trend_exit_ma[i]) and close[i] < trend_exit_ma[i]:
-                    exitt = True
-                elif (
-                    np.isfinite(highest_close)
-                    and highest_close > 0
-                    and close[i] <= highest_close * (1.0 - params.trend_drawdown_pct)
+        # 成交当日不再用同一收盘价生成新决策，避免同价反向。
+        if executed:
+            continue
+
+        # 2) 用今日收盘数据生成明日执行的决策。
+        if holding:
+            if not entered_today:
+                held_days += 1
+                if np.isfinite(close[i]):
+                    highest_close = (
+                        close[i] if not np.isfinite(highest_close)
+                        else max(highest_close, close[i])
+                    )
+
+            if not entered_today:
+                exitt = False
+                # 按入场来源的基本退出规则。
+                if entry_source == "oversold":
+                    if np.isfinite(mfi[i]) and mfi[i] >= params.mfi_overbought:
+                        exitt = True
+                elif entry_source == "trend":
+                    if np.isfinite(trend_exit_ma[i]) and close[i] < trend_exit_ma[i]:
+                        exitt = True
+                    elif (
+                        np.isfinite(highest_close)
+                        and highest_close > 0
+                        and close[i] <= highest_close * (1.0 - params.trend_drawdown_pct)
+                    ):
+                        exitt = True
+
+                # 共同失效规则 A：满 30 日后仍同时低于 MA60 与入场参考价。
+                if (
+                    not exitt
+                    and held_days >= params.min_hold_days
+                    and np.isfinite(common_exit_ma[i])
+                    and close[i] < common_exit_ma[i]
+                    and np.isfinite(entry_price)
+                    and close[i] < entry_price
                 ):
                     exitt = True
 
-            # 共同失效规则 A：满 30 日后仍同时低于 MA60 与入场参考价。
-            if (
-                not exitt
-                and held_days >= params.min_hold_days
-                and np.isfinite(common_exit_ma[i])
-                and close[i] < common_exit_ma[i]
-                and np.isfinite(entry_price)
-                and close[i] < entry_price
-            ):
-                exitt = True
+                # 共同失效规则 B：EMA3(MFI) 高位且 3 日差值为负，价格跌破 MA20。
+                if (
+                    not exitt
+                    and np.isfinite(mfi_ema[i])
+                    and mfi_ema[i] >= params.mfi_ema_high
+                    and np.isfinite(mfi_ema_diff[i])
+                    and mfi_ema_diff[i] < params.mfi_ema_diff_max
+                    and np.isfinite(trend_exit_ma[i])
+                    and close[i] < trend_exit_ma[i]
+                ):
+                    exitt = True
 
-            # 共同失效规则 B：EMA3(MFI) 高位且 3 日差值未负，价格跌破 MA20。
-            if (
-                not exitt
-                and np.isfinite(mfi_ema[i])
-                and mfi_ema[i] >= params.mfi_ema_high
-                and np.isfinite(mfi_ema_diff[i])
-                and mfi_ema_diff[i] >= params.mfi_ema_diff_min
-                and np.isfinite(trend_exit_ma[i])
-                and close[i] < trend_exit_ma[i]
-            ):
-                exitt = True
-
-            if exitt:
-                signal[i] = -1
-                holding = False
-                held_days = 0
-                entry_price = np.nan
-                entry_source = ""
-                highest_close = np.nan
+                if exitt:
+                    pending_action = -1
         else:
             if oversold_entry[i]:
-                signal[i] = 1
-                holding = True
-                held_days = 0
-                entry_price = close[i]
-                entry_source = "oversold"
-                highest_close = close[i]
+                pending_action = 1
+                pending_source = "oversold"
             elif trend_entry[i]:
-                signal[i] = 1
-                holding = True
-                held_days = 0
-                entry_price = close[i]
-                entry_source = "trend"
-                highest_close = close[i]
+                pending_action = 1
+                pending_source = "trend"
 
     overlays = {
         "mfi": mfi,
@@ -349,7 +370,8 @@ STRATEGY = StrategySpec(
         "日线 MFI(7) 双入场：超卖反弹（MFI≤30 + 下降速率≥-20 + 收盘≤MA20×1.01）"
         "与趋势突破（MFI 55~80 + 突破前60日最高收盘 + 站上MA60 + 追高限制）；"
         "按入场来源分别以 MFI≥80、跌破MA20/回撤8%离场，并叠加持仓满30日"
-        "双双跌破MA60与入场价、EMA3(MFI)高位转弱两条共同失效规则，共用一笔仓位。"
+        "双双跌破MA60与入场价、EMA3(MFI)高位且3日差为负转弱两条共同失效规则，"
+        "共用一笔仓位，T+1 收盘成交。"
     ),
     params_model=CoalEtfMfiTrendParams,
     min_bars=_min_bars,

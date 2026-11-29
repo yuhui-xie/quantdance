@@ -29,7 +29,7 @@
     "mfi_ema_period": 3,
     "mfi_ema_high": 65.0,
     "mfi_ema_diff_lookback": 3,
-    "mfi_ema_diff_min": 0.0
+    "mfi_ema_diff_max": 0.0
   },
   "output_options": {
     "json": false,
