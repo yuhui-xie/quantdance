@@ -1,0 +1,38 @@
+{
+  "data_source": "a_stock_data",
+  "strategy_id": "coal_etf_mfi_trend",
+  "symbol": "515220",
+  "start_date": "2021-01-01",
+  "end_date": "2026-09-18",
+  "initial_cash": 100000,
+  "commission": 0.0003,
+  "strategy_params": {
+    "mfi_period": 7,
+    "mfi_oversold": 30.0,
+    "mfi_overbought": 80.0,
+    "mfi_decline_ma": 5,
+    "mfi_decline_lookback": 2,
+    "mfi_decline_floor": -20.0,
+    "entry_ma_period": 20,
+    "entry_ma_buffer": 0.01,
+    "enable_trend_entry": true,
+    "trend_mfi_min": 55.0,
+    "trend_mfi_max": 80.0,
+    "trend_breakout_lookback": 60,
+    "trend_ma_period": 60,
+    "trend_max_ma_entry_mult": 1.08,
+    "trend_max_ma_trend_mult": 1.15,
+    "trend_exit_ma_period": 20,
+    "trend_drawdown_pct": 0.08,
+    "min_hold_days": 30,
+    "common_exit_ma_period": 60,
+    "mfi_ema_period": 3,
+    "mfi_ema_high": 65.0,
+    "mfi_ema_diff_lookback": 3,
+    "mfi_ema_diff_min": 0.0
+  },
+  "output_options": {
+    "json": false,
+    "report": "out\\backtest_coal_etf_mfi_trend.html"
+  }
+}
