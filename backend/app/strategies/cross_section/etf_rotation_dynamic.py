@@ -2,8 +2,8 @@
 
 与 ``etf_rotation`` 的固定 config 池 / 按 9 大类发现不同，本策略**不预设行业
 分类**：每个决策日从全市场 ETF 面板出发，按「流动性 → 资产分类 → 跟踪指数身份
-去重 → 收益相关性暴露组聚类」得到动态候选池（通常上百只），再用归一化收盘价
-回归斜率（×R²）的横截面 z 值选 top-N 等权持有。
+去重 → 收益相关性暴露组聚类」得到动态候选池（通常上百只），再在
+``eligible_scope`` 全池标准化后按综合分选 top-N 等权持有。
 
 选池规则（详见 :mod:`app.strategies.cross_section.etf_dynamic_pool`）：
 
@@ -17,11 +17,18 @@
    多只增强 ETF **不再互相合并**；
 4. **暴露组聚类**：近 120 个交易日日收益，共同观测 ≥60 才计算相关；以 0.9 为阈值
    做完整连接聚类，每组最多留 2 只（按近 120 日成交均额）。
-5. 对池内成员做动量斜率打分，取得分最高的 ``top_n`` 只，月度调仓。
+5. **打分与过滤**：综合分 = ``Z(M40) − 0.1×Z(M20) −
+   0.1×Z(LOG(5 日均额/10 日均额))``，其中 M40/M20 为 40/20 日归一化收盘价回归
+   斜率×R²；z 的均值/标准差取自 ``eligible_scope`` 全池。买入前还要求 40 日原始
+   斜率>0、20 日年化波动≤40%、近 10 日涨幅≤10%，且综合分>0；
+6. **RSRS 门控**：选出的 top-N 逐票要求 ``RSRS(18,120) > -0.5``，否则不买入、
+   不顺位递补（top_n=1 时即空仓）。
 
 选池接口返回 ``(eligible_scope, representative_pool)``：前者是尚未身份去重/聚类的
-合格范围，后者是最终代表池。每个自然月第一次调用时以**月初第一个交易日**为 asof
-计算一次，写入 ``ctx.cache`` 后整月锁定，月度检查日复用同一份池；进入下月才重算。
+合格范围，后者是最终代表池；前者同时作为标准化全域。每个自然月第一次调用时以
+**月初第一个交易日**为 asof 计算一次，写入 ``ctx.cache`` 后整月锁定，月度检查日
+复用同一份池；进入下月才重算。全池均值/标准差保留在 ``ctx.cache``，用于给旧仓
+（不在本月候选集内）计算公平分，供 ``rotate_threshold<1`` 的惰性轮动比较。
 
 数据窗口一律只读 ``date <= asof``，无前视。``default_universe="etf_market"``
 会一次性载入全市场 ETF 全历史面板，由策略在每个决策日按 asof 自然纳入新上市标的。
@@ -40,11 +47,10 @@ import numpy as np
 from pydantic import Field
 
 from app.data_sources.exchange_etf_metadata import load_exchange_etf_metadata
-from app.factors.cross_section import zscore
 from app.factors.momentum import price_history, slope_momentum
+from app.factors.rsrs import rsrs
 from app.strategies.base import CrossSectionContext, CrossSectionStrategySpec
 from app.strategies.cross_section.common import (
-    apply_score_threshold_rotation,
     asof_tradeable_row,
     record_decision_pool,
 )
@@ -59,6 +65,11 @@ from app.strategies.cross_section.etf_dynamic_pool import (
     discover_dynamic_etf_pool,
     load_etf_registry,
 )
+from app.strategies.cross_section.etf_rotation import (
+    annualized_volatility,
+    log_amount_spike,
+    recent_gain,
+)
 
 # ctx.cache 中保存上一决策日持仓的键，用于得分比例惰性轮动。
 HOLDINGS_CACHE_KEY = "etf_rotation_dynamic_holdings"
@@ -70,23 +81,90 @@ MONTHLY_POOL_CACHE_KEY = "etf_rotation_dynamic_monthly_pool"
 CALENDAR_CACHE_KEY = "etf_rotation_dynamic_calendar"
 # ctx.cache 中保存交易所官方 ETF 目录（一次回测只加载一次）。
 OFFICIAL_METADATA_CACHE_KEY = "etf_rotation_dynamic_official_metadata"
+# ctx.cache 中保存本次全池标准化的均值/标准差，供月度检查或旧仓公平分复用。
+POOL_STATS_CACHE_KEY = "etf_rotation_dynamic_pool_stats"
+# ctx.cache 中保存旧仓（不在候选集内）用全池均值/标准差算出的公平分。
+FAIR_SCORE_CACHE_KEY = "etf_rotation_dynamic_fair_scores"
 
 
 class EtfDynamicRotationParams(DecisionFrequencyParams):
     top_n: int = Field(
-        5, ge=1, le=100, description="等权持有的 ETF 数量（按动量斜率 z 值排序）"
+        1, ge=1, le=100, description="等权持有的 ETF 数量（按综合分排序）"
     )
     slope_days: int = Field(
-        60, ge=2, le=504, description="归一化收盘价线性回归窗口（交易日数）"
+        40, ge=2, le=504, description="长窗 M40：归一化收盘价线性回归窗口（交易日数）"
+    )
+    short_term_slope_days: int = Field(
+        20, ge=2, le=252, description="短窗 M20：用于综合分扣减的斜率窗口"
+    )
+    short_term_damp_coef: float = Field(
+        0.1,
+        ge=0.0,
+        le=1.0,
+        description="综合分中 Z(M20) 的扣减系数（默认 0.1）",
+    )
+    amount_recent_days: int = Field(
+        5, ge=1, le=60, description="量能比的近期窗口：近 N 日成交均额"
+    )
+    amount_baseline_days: int = Field(
+        10, ge=1, le=120, description="量能比的基线窗口：紧邻其前的 N 日成交均额"
+    )
+    amount_surge_damp_coef: float = Field(
+        0.1,
+        ge=0.0,
+        le=1.0,
+        description="综合分中 Z(LOG(5日均额/10日均额)) 的扣减系数（默认 0.1）",
     )
     rotate_threshold: float = Field(
         1.0,
         ge=0.0,
         le=1.0,
         description=(
-            "轮动惰性阈值：当前持仓得分不低于新入选标的得分×该阈值时保持不动；"
+            "轮动惰性阈值：当前持仓公平分不低于新入选标的得分×该阈值时保持不动；"
             "1.0=关闭惰性（默认），越接近 0 惰性越强。"
         ),
+    )
+
+    # ---- 绝对过滤（买入门槛）----
+    require_raw_trend: bool = Field(
+        True, description="要求标的自身近 raw_trend_days 日原始回归斜率>0"
+    )
+    raw_trend_days: int = Field(
+        40, ge=2, le=504, description="原始趋势门槛的回归窗口"
+    )
+    max_annualized_vol: float | None = Field(
+        0.40,
+        ge=0,
+        description="近 vol_lookback 日对数收益年化波动率上限（0.40=40%）；None 关闭",
+    )
+    vol_lookback: int = Field(20, ge=2, le=250, description="年化波动率回看窗口")
+    max_recent_gain_pct: float | None = Field(
+        10.0,
+        ge=0,
+        description="近 recent_gain_days 日简单涨幅上限（%）；None 关闭",
+    )
+    recent_gain_days: int = Field(10, ge=2, le=250, description="近期涨幅回看窗口")
+    require_positive_score: bool = Field(
+        True, description="只保留综合分>min_score 的候选；否则空仓"
+    )
+    min_score: float = Field(0.0, description="综合分下限（默认 0）")
+
+    # ---- 选出后的 RSRS 门控 ----
+    rsrs_gate: bool = Field(
+        True,
+        description=(
+            "对选出的 top_n 逐票计算 RSRS(18,120)，rsrs>-0.5 才允许持有；"
+            "不达标者本轮不买入、不顺位递补，仓位留现金。数据不足按不通过处理。"
+        ),
+    )
+    rsrs_regression_days: int = Field(
+        18, ge=2, le=120, description="RSRS high~low 回归窗口"
+    )
+    rsrs_zscore_days: int = Field(
+        120, ge=10, le=500, description="RSRS beta 的时序标准分窗口"
+    )
+    rsrs_threshold: float = Field(
+        -0.5, description="RSRS 门控阈值：必须严格大于该值"
     )
 
     # ---- 动态池 ----
@@ -260,12 +338,211 @@ def monthly_pool_selection(
     return selection
 
 
+def _absolute_filter_failure(
+    params: EtfDynamicRotationParams,
+    closes: np.ndarray,
+    n_bars: int,
+) -> str | None:
+    """买入前的绝对过滤：原始趋势 → 年化波动 → 近期涨幅。
+
+    返回第一条未通过项的名字；全通过返回 None。只看 asof 之前的收盘价。
+    """
+    if params.require_raw_trend:
+        if n_bars < params.raw_trend_days:
+            return "require_raw_trend"
+        raw_slope = slope_momentum(closes, params.raw_trend_days)
+        if raw_slope is None or not np.isfinite(raw_slope) or raw_slope <= 0:
+            return "require_raw_trend"
+    if params.max_annualized_vol is not None:
+        if n_bars < params.vol_lookback + 1:
+            return "max_annualized_vol"
+        vol = annualized_volatility(closes, params.vol_lookback)
+        if vol is None or vol > params.max_annualized_vol:
+            return "max_annualized_vol"
+    if params.max_recent_gain_pct is not None:
+        if n_bars < params.recent_gain_days + 1:
+            return "max_recent_gain_pct"
+        gain = recent_gain(closes, params.recent_gain_days)
+        if gain is None or gain * 100.0 > params.max_recent_gain_pct:
+            return "max_recent_gain_pct"
+    return None
+
+
+def _raw_factors(
+    value_df: Any,
+    asof: str,
+    params: EtfDynamicRotationParams,
+) -> dict[str, Any] | None:
+    """计算综合分所需的三个原始因子；任一不可得返回 None。
+
+    - ``m40``：近 slope_days 日归一化收盘价回归斜率×R²；
+    - ``m20``：近 short_term_slope_days 日同口径斜率；
+    - ``amount_log``：LOG(近 5 日成交均额 / 紧邻其前 10 日成交均额)。
+    """
+    if value_df is None or getattr(value_df, "empty", True):
+        return None
+    history = price_history(value_df, asof)
+    closes = history["close"].astype(float).to_numpy() if len(history) else np.array([])
+    if len(closes) < max(params.slope_days, params.short_term_slope_days):
+        return None
+    m40 = slope_momentum(closes, params.slope_days)
+    m20 = slope_momentum(closes, params.short_term_slope_days)
+    if (
+        m40 is None
+        or m20 is None
+        or not np.isfinite(m40)
+        or not np.isfinite(m20)
+    ):
+        return None
+    amount_log = log_amount_spike(
+        value_df,
+        asof,
+        params.amount_recent_days,
+        params.amount_baseline_days,
+    )
+    if amount_log is None or not np.isfinite(amount_log):
+        return None
+    return {
+        "closes": closes,
+        "n_bars": len(closes),
+        "m40": float(m40),
+        "m20": float(m20),
+        "amount_log": float(amount_log),
+    }
+
+
+def _pool_factor_stats(
+    selection: EtfPoolSelection,
+    ctx: CrossSectionContext,
+    asof: str,
+    params: EtfDynamicRotationParams,
+) -> tuple[dict[str, tuple[float, float]], int, dict[str, dict[str, Any]]]:
+    """在 ``eligible_scope`` 全池上计算三个因子的均值/标准差（ddof=0）。
+
+    标准化域是**合格范围**（非最终代表池）：代表池的成员较少且经过相关性去重，
+    用它做 z 会让分数随聚类结果漂移；全池标准化更稳定，也便于用同一组均值/标准差
+    给旧仓算公平分。返回同时保留每个成员的原始因子，避免候选阶段重复计算。
+    """
+    values: dict[str, list[float]] = {"m40": [], "m20": [], "amount_log": []}
+    raw_by_symbol: dict[str, dict[str, Any]] = {}
+    for symbol in selection.eligible_scope:
+        payload = ctx.panel.get(symbol)
+        value_df = payload.get("value") if payload else None
+        raw = _raw_factors(value_df, asof, params)
+        if raw is None:
+            continue
+        raw_by_symbol[symbol] = raw
+        values["m40"].append(raw["m40"])
+        values["m20"].append(raw["m20"])
+        values["amount_log"].append(raw["amount_log"])
+
+    stats: dict[str, tuple[float, float]] = {}
+    for key, arr in values.items():
+        if len(arr) < 2:
+            stats[key] = (0.0, 0.0)
+        else:
+            stats[key] = (float(np.mean(arr)), float(np.std(arr)))
+    return stats, len(values["m40"]), raw_by_symbol
+
+
+def _composite_score(
+    raw: dict[str, Any],
+    stats: dict[str, tuple[float, float]],
+    params: EtfDynamicRotationParams,
+) -> tuple[float, float, float, float]:
+    """Z(M40) − coef×Z(M20) − coef×Z(LOG 量能比)；返回总分与三个 z。"""
+    def z(key: str, value: float) -> float:
+        mean, std = stats.get(key, (0.0, 0.0))
+        return 0.0 if std == 0 else (value - mean) / std
+
+    z40 = z("m40", raw["m40"])
+    z20 = z("m20", raw["m20"])
+    z_amt = z("amount_log", raw["amount_log"])
+    score = (
+        z40
+        - params.short_term_damp_coef * z20
+        - params.amount_surge_damp_coef * z_amt
+    )
+    return float(score), z40, z20, z_amt
+
+
+def _apply_rotation(
+    ctx: CrossSectionContext,
+    candidates: list[dict[str, Any]],
+    fair_scores: dict[str, float],
+    top_n: int,
+    threshold: float,
+    *,
+    cache_key: str,
+) -> list[str]:
+    """得分比例惰性轮动；旧仓用 ``fair_scores``（全池均值/标准差）+ 当前持仓比较。"""
+    selected = [c["symbol"] for c in candidates[:top_n]]
+    score_by = {c["symbol"]: float(c["score"]) for c in candidates}
+    score_by.update(fair_scores)
+    held = list(ctx.cache.get(cache_key) or [])
+    if threshold < 1.0 and held and selected:
+        held_set = set(held)
+        selected_set = set(selected)
+        for symbol in held:
+            if symbol in selected_set or symbol not in score_by:
+                continue
+            displaceable = [
+                s for s in selected if s not in held_set and s != symbol
+            ]
+            if not displaceable:
+                continue
+            weakest = min(displaceable, key=lambda s: score_by[s])
+            if score_by[symbol] >= threshold * score_by[weakest]:
+                selected_set.discard(weakest)
+                selected_set.add(symbol)
+        selected = sorted(selected_set, key=lambda s: score_by[s], reverse=True)
+    ctx.cache[cache_key] = list(selected)
+    return selected
+
+
+def _rsrs_gate(
+    selected: list[str],
+    ctx: CrossSectionContext,
+    asof: str,
+    params: EtfDynamicRotationParams,
+    by_symbol: dict[str, dict[str, Any]],
+) -> list[str]:
+    """对选出的持仓逐票做 RSRS 门控；不达标者不买入、不顺位递补。
+
+    与 etf_rotation 的 ``rsrs_gate`` 不同，这里**数据不足也按不通过处理**：
+    用户口径是 ``RSRS(18,120) > -0.5`` 才持有，否则空仓。
+    """
+    allowed: list[str] = []
+    for symbol in selected:
+        payload = ctx.panel.get(symbol)
+        value_df = payload.get("value") if payload else None
+        history = price_history(value_df, asof) if value_df is not None else None
+        result = None
+        if history is not None and len(history):
+            result = rsrs(
+                history,
+                regression_days=params.rsrs_regression_days,
+                zscore_days=params.rsrs_zscore_days,
+            )
+        passed = result is not None and float(result.value) > params.rsrs_threshold
+        cand = by_symbol.get(symbol)
+        if cand is not None:
+            cand["rsrs"] = result.value if result is not None else None
+            cand["rsrs_beta"] = result.beta if result is not None else None
+            cand["rsrs_r2"] = result.r_squared if result is not None else None
+            cand["rsrs_z"] = result.zscore if result is not None else None
+            cand["rsrs_pass"] = passed
+        if passed:
+            allowed.append(symbol)
+    return allowed
+
+
 def select_etf_dynamic_rotation(
     asof: str,
     ctx: CrossSectionContext,
     params: EtfDynamicRotationParams,
 ) -> tuple[list[str], list[dict[str, Any]]]:
-    """决策日：取本月锁定的动态池，再在池内做动量斜率横截面排序。"""
+    """决策日：取本月锁定的动态池，全池标准化后选第一名并做 RSRS 门控。"""
     selection = monthly_pool_selection(asof, ctx, params)
     pool = selection.representative_pool
     # 空池也登记：这正是调参时最需要看到的"该日为何无标的可买"。
@@ -273,6 +550,16 @@ def select_etf_dynamic_rotation(
     if not pool:
         ctx.cache[HOLDINGS_CACHE_KEY] = []
         return [], []
+
+    # 标准化域 = eligible_scope 全池；均值/标准差保留在 cache，供旧仓公平分复用。
+    stats, stat_count, raw_by_symbol = _pool_factor_stats(
+        selection, ctx, asof, params
+    )
+    ctx.cache[POOL_STATS_CACHE_KEY] = {
+        "asof": str(asof)[:10],
+        "count": stat_count,
+        "stats": stats,
+    }
 
     candidates: list[dict[str, Any]] = []
     for symbol in pool:
@@ -289,12 +576,15 @@ def select_etf_dynamic_rotation(
         )
         if row is None:
             continue
-        history = price_history(value_df, asof)
-        if len(history) < params.slope_days:
+        raw = raw_by_symbol.get(symbol)
+        if raw is None:
+            raw = _raw_factors(value_df, asof, params)
+        if raw is None:
             continue
-        closes = history["close"].astype(float).to_numpy()
-        slope = slope_momentum(closes, params.slope_days)
-        if slope is None or not np.isfinite(slope):
+        if _absolute_filter_failure(params, raw["closes"], raw["n_bars"]):
+            continue
+        score, z40, z20, z_amt = _composite_score(raw, stats, params)
+        if params.require_positive_score and score <= params.min_score:
             continue
         candidates.append(
             {
@@ -302,8 +592,13 @@ def select_etf_dynamic_rotation(
                 "name": ctx.names.get(symbol, ""),
                 "asof": str(asof)[:10],
                 "close": float(row.get("close")),
-                "score": float(slope),
-                "slope_raw": float(slope),
+                "score": score,
+                "m40": raw["m40"],
+                "m20": raw["m20"],
+                "amount_log": raw["amount_log"],
+                "z_m40": z40,
+                "z_m20": z20,
+                "z_amount_log": z_amt,
             }
         )
 
@@ -311,20 +606,41 @@ def select_etf_dynamic_rotation(
         ctx.cache[HOLDINGS_CACHE_KEY] = []
         return [], []
 
-    z_values = zscore([c["score"] for c in candidates])
-    for idx, cand in enumerate(candidates):
-        cand["score"] = float(z_values[idx])
     candidates.sort(key=lambda item: (-item["score"], item["symbol"]))
     for idx, cand in enumerate(candidates):
         cand["rank"] = idx + 1
 
-    selected = apply_score_threshold_rotation(
+    # 旧仓公平分：用同一组全池均值/标准差，对已持有但不在候选集内的标的算分。
+    held = list(ctx.cache.get(HOLDINGS_CACHE_KEY) or [])
+    fair_scores: dict[str, float] = {}
+    for symbol in held:
+        raw = raw_by_symbol.get(symbol)
+        if raw is None:
+            payload = ctx.panel.get(symbol)
+            value_df = payload.get("value") if payload else None
+            raw = _raw_factors(value_df, asof, params)
+        if raw is None:
+            continue
+        if _absolute_filter_failure(params, raw["closes"], raw["n_bars"]):
+            continue
+        fair_scores[symbol] = _composite_score(raw, stats, params)[0]
+    ctx.cache[FAIR_SCORE_CACHE_KEY] = dict(fair_scores)
+
+    selected = _apply_rotation(
         ctx,
         candidates,
+        fair_scores,
         params.top_n,
         params.rotate_threshold,
         cache_key=HOLDINGS_CACHE_KEY,
     )
+
+    # RSRS 门控：选出的第一名（或 top_n）逐票检查，不达标不顺位递补。
+    if params.rsrs_gate:
+        by_symbol = {c["symbol"]: c for c in candidates}
+        selected = _rsrs_gate(selected, ctx, asof, params, by_symbol)
+        ctx.cache[HOLDINGS_CACHE_KEY] = list(selected)
+
     selected_set = set(selected)
     for cand in candidates:
         cand["selected"] = cand["symbol"] in selected_set
@@ -363,7 +679,10 @@ STRATEGY = CrossSectionStrategySpec(
         "排除跨境/固收/期货商品/REITs，保留境内权益与黄金；按跟踪指数身份去重"
         "（官方指数代码优先，其次清洗名称；增强型按代码单独处理、不互相合并）；再用近 120"
         "日日收益的完整连接聚类（相关 ≥0.9、共同观测 ≥60）形成暴露组，每组最多 2 只、"
-        "按近 120 日成交均额取代表。池内按归一化收盘价回归斜率（×R²）横截面 z 值月度轮动。"
+        "按近 120 日成交均额取代表。eligible_scope 全池标准化后按 "
+        "Z(M40)−0.1Z(M20)−0.1Z(LOG 5/10 日成交均额比) 选 top-N；叠加 40 日原始斜率>0、"
+        "20 日年化波动≤40%、近 10 日涨幅≤10%、综合分>0，选出后再过 RSRS(18,120)>-0.5 "
+        "门控，不达标空仓。"
     ),
     params_model=EtfDynamicRotationParams,
     select=select_etf_dynamic_rotation,
@@ -371,7 +690,7 @@ STRATEGY = CrossSectionStrategySpec(
     default_universe="etf_market",
     requires_symbols=False,
     needs_fundamentals=False,
-    default_top_n=5,
+    default_top_n=1,
     warnings=(
         "全市场选池需要足够的 max_universe；默认 80/200 会先截断 ETF 面板。",
     ),

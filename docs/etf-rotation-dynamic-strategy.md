@@ -197,11 +197,43 @@ SZSE `投资类别`：`债券基金` / `货币市场基金` 排除；`商品基�
 
 深交所对高频抓取会直接断连，因此代码默认走缓存 + 低并发；手动刷新建议间隔使用。
 
-## 2. 池内轮动
+## 2. 打分、过滤与轮动
 
-池内成员通过 `asof_tradeable_row`（非停牌、非涨跌停）与
-`len(history) >= slope_days` 后，计算近 `slope_days`（60）根收盘价归一化后的
-最小二乘回归斜率 × R²，取当日池内横截面 z 值排序，等权持有 `top_n`（默认 5）只。
+### 2.1 因子与综合分
+
+- **M40**：近 `slope_days`（40）根收盘价按首值归一化后的回归斜率 × R²；
+- **M20**：近 `short_term_slope_days`（20）日同口径斜率；
+- **量能比**：`LOG(近 5 日成交均额 / 紧邻其前 10 日成交均额)`。
+
+综合分：
+
+```
+score = Z(M40) − 0.1 × Z(M20) − 0.1 × Z(LOG(5日均额/10日均额))
+```
+
+标准化域是 **`eligible_scope` 全池**（不是最终代表池）：均值/标准差取全池
+（ddof=0），代表池成员再用同一组参数换算 z。全池均值/标准差同时写入
+`ctx.cache["etf_rotation_dynamic_pool_stats"]`，并用于给旧仓（不在本月候选集内）
+计算**公平分**（写入 `ctx.cache["etf_rotation_dynamic_fair_scores"]`），供
+`rotate_threshold<1` 的惰性轮动比较。
+
+### 2.2 买入门槛
+
+候选（`representative_pool` 成员）除可交易、因子可算外，还须全部满足：
+
+- 近 `raw_trend_days`（40）日**原始**回归斜率 > 0；
+- 近 `vol_lookback`（20）日对数收益年化波动率 ≤ `max_annualized_vol`（40%）；
+- 近 `recent_gain_days`（10）日简单涨幅 ≤ `max_recent_gain_pct`（10%）；
+- 综合分 > `min_score`（默认 0）。
+
+任一不满足即不进入候选；全部候选都不满足则空仓。
+
+### 2.3 选出与 RSRS 门控
+
+按综合分降序取 `top_n`（默认 1）。选出后对每只逐票计算
+`RSRS = z(beta) × R² × beta`（18 日 high~low 回归、120 个 beta 的时序标准分），
+要求 `RSRS > -0.5` 才允许持有；不达标者**不顺位递补**，该仓位留现金
+（`top_n=1` 时即整月空仓）。数据不足无法计算 RSRS 时按不通过处理。
 
 - `rotate_threshold`（默认 1.0）：1.0 为纯按得分轮动；调小可增加惰性、减少换手。
 - 决策日由 `decision_frequency`（默认 `monthly`）统一控制，锚定自然月，见
@@ -242,9 +274,20 @@ SZSE `投资类别`：`债券基金` / `货币市场基金` 排除；`商品基�
 
 | 参数 | 默认 | 含义 |
 | --- | --- | --- |
-| `top_n` | 5 | 等权持有数量 |
-| `slope_days` | 60 | 动量斜率回归窗口 |
+| `top_n` | 1 | 等权持有数量 |
+| `slope_days` | 40 | M40 长窗回归窗口 |
+| `short_term_slope_days` | 20 | M20 短窗回归窗口 |
+| `short_term_damp_coef` | 0.1 | 综合分中 Z(M20) 的扣减系数 |
+| `amount_recent_days` / `amount_baseline_days` | 5 / 10 | 量能比的近期/基线窗口 |
+| `amount_surge_damp_coef` | 0.1 | 综合分中量能比 z 的扣减系数 |
 | `rotate_threshold` | 1.0 | 轮动惰性阈值 |
+| `require_raw_trend` / `raw_trend_days` | true / 40 | 原始斜率>0 门槛 |
+| `max_annualized_vol` / `vol_lookback` | 0.40 / 20 | 年化波动率上限与窗口 |
+| `max_recent_gain_pct` / `recent_gain_days` | 10.0 / 10 | 近期涨幅上限与窗口 |
+| `require_positive_score` / `min_score` | true / 0.0 | 综合分下限 |
+| `rsrs_gate` | true | 选出后 RSRS 门控 |
+| `rsrs_regression_days` / `rsrs_zscore_days` | 18 / 120 | RSRS 回归窗与标准分窗 |
+| `rsrs_threshold` | -0.5 | RSRS 必须严格大于该值 |
 | `pool_min_listing_days` | 182 | 上市时长门槛（自然日） |
 | `pool_amount_window_days` | 120 | 流动性窗口（交易日） |
 | `pool_min_positive_days` | 60 | 窗口内最少正成交额日数 |
