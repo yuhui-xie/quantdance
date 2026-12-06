@@ -30,6 +30,8 @@
     "pool_corr_threshold": 0.9,
     "pool_max_per_group": 2,
     "pool_enhanced_separate": true,
+    "pool_use_official_metadata": true,
+    "pool_official_refresh": false,
     "exclude_limit": true,
     "exclude_suspended": true,
     "limit_pct_threshold": 9.5

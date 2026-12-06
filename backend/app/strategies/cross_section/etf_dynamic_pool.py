@@ -9,16 +9,20 @@
      ``min_positive_days``（60）；
    - 上述窗口内正成交额的日均值 ≥ ``min_avg_amount``（默认 500 万元）。
 2. **资产分类**：排除跨境 / 固收（债券、货币、现金管理）/ 期货商品 / REITs，
-   保留境内权益（宽基、行业、主题）与黄金类产品。分类优先用可选登记表
-   （``config/etf_asset_registry.json``，即"历史档案"）的显式标注，否则用名称关键词。
-3. **跟踪指数身份去重**：每个决策日按 ETF 的跟踪指数身份只保留一只（历史成交额
-   最高的代表）。身份来源优先级：登记表 ``tracking_index`` → 清洗后的名称。
-   增强型 ETF 默认加 ``增强|`` 前缀单独成组，不与同指数的普通 ETF 合并。
+   保留境内权益（宽基、行业、主题）与黄金类产品。分类优先级：
+   可选登记表（``config/etf_asset_registry.json``）→ 交易所官方目录
+   （SSE ``subClass`` / SZSE ``投资类别``，见
+   :mod:`app.data_sources.exchange_etf_metadata`）→ 名称关键词。
+3. **跟踪指数身份去重**：每个决策日按 ETF 的跟踪指数身份只保留一只（近 120 个
+   交易日成交均额最高的代表）。身份来源优先级：登记表 ``tracking_index`` →
+   交易所官方跟踪指数代码 → 清洗后的名称。
+   增强型 ETF 默认用 ``增强|<symbol>`` 作为身份：不与同指数的普通 ETF 合并，
+   也不再把同指数的多只增强 ETF 互相合并。
 4. **暴露组聚类**：对去重后的候选，用近 ``corr_window_days``（120）个交易日日收益
    计算两两 Pearson 相关；只有共同观测 ≥ ``min_common_obs``（60）的配对才参与计算。
    以 ``corr_threshold``（0.9）做**完整连接**（complete-linkage）层次聚类：只有
    两组之间所有交叉配对都 ≥ 阈值才允许合并。每个暴露组最多保留
-   ``max_per_group``（2）只，按历史成交额取代表。
+   ``max_per_group``（2）只，按近 ``amount_window_days`` 成交均额取代表。
 
 最终通常得到上百只动态候选——同一跟踪指数的多只 ETF 先收敛成一只，再由相关性
 把"名字不同但涨跌几乎同步"的品种聚成组，组内只留流动性最好的两只。这样既避免
@@ -33,10 +37,12 @@ import json
 import re
 from dataclasses import dataclass, field
 from pathlib import Path
-from typing import Any, Mapping
+from typing import Any, Mapping, NamedTuple
 
 import numpy as np
 import pandas as pd
+
+from app.data_sources.exchange_etf_metadata import ExchangeEtfRecord
 
 # ---------------------------------------------------------------------------
 # 资产分类
@@ -48,6 +54,7 @@ ASSET_EXCLUDED_CROSS_BORDER = "excluded_cross_border"
 ASSET_EXCLUDED_FIXED_INCOME = "excluded_fixed_income"
 ASSET_EXCLUDED_FUTURES = "excluded_futures"
 ASSET_EXCLUDED_REIT = "excluded_reit"
+ASSET_EXCLUDED_OTHER = "excluded_other"
 
 KEEP_ASSET_CLASSES = frozenset({ASSET_EQUITY, ASSET_GOLD})
 ALL_ASSET_CLASSES = frozenset(
@@ -58,8 +65,31 @@ ALL_ASSET_CLASSES = frozenset(
         ASSET_EXCLUDED_FIXED_INCOME,
         ASSET_EXCLUDED_FUTURES,
         ASSET_EXCLUDED_REIT,
+        ASSET_EXCLUDED_OTHER,
     }
 )
+
+# 交易所官方分类 -> 本模块资产类别。
+# SSE subClass：01/03/09/31 为境内股票；02/05/32/37 固收与货币；
+# 06 黄金；08（沪港深）/33（跨境/QDII）为跨境。
+SSE_SUBCLASS_ASSETS: dict[str, str] = {
+    "01": ASSET_EQUITY,
+    "03": ASSET_EQUITY,
+    "09": ASSET_EQUITY,
+    "31": ASSET_EQUITY,
+    "02": ASSET_EXCLUDED_FIXED_INCOME,
+    "05": ASSET_EXCLUDED_FIXED_INCOME,
+    "32": ASSET_EXCLUDED_FIXED_INCOME,
+    "37": ASSET_EXCLUDED_FIXED_INCOME,
+    "06": ASSET_GOLD,
+    "08": ASSET_EXCLUDED_CROSS_BORDER,
+    "33": ASSET_EXCLUDED_CROSS_BORDER,
+}
+
+# SZSE 投资类别。股票基金只保证"权益"，跨境仍由名称补充判断；
+# 商品基金里黄金放行、其余按期货商品排除。
+SZSE_FIXED_INCOME_CATEGORIES = frozenset({"债券基金", "货币市场基金"})
+SZSE_OTHER_EXCLUDED_CATEGORIES = frozenset({"其它基金", "混合基金", "ABS"})
 
 # 跨境 / 境外：名称里出现这些词即视为非境内权益。注意不收录裸"跨境"之外的
 # 泛化词，避免误伤"跨境支付"这类境内主题（见 _DOMESTIC_EXCEPTIONS）。
@@ -108,35 +138,79 @@ def _norm_text(name: str | None) -> str:
     return text.upper()
 
 
+def _is_cross_border(name: str | None) -> bool:
+    """名称是否指向跨境品种；境内例外（如跨境支付）不算。"""
+    n = _norm_text(name)
+    if any(token in n for token in _DOMESTIC_EXCEPTIONS):
+        return False
+    return any(token.upper() in n for token in _CROSS_BORDER_TOKENS)
+
+
+def _is_gold_asset(name: str | None) -> bool:
+    """名称是否指向黄金资产（黄金股/黄金产业是权益，不算黄金资产）。"""
+    n = _norm_text(name)
+    return any(token.upper() in n for token in _GOLD_TOKENS) and not any(
+        token.upper() in n for token in _GOLD_EQUITY_TOKENS
+    )
+
+
+def _official_asset_class(
+    name: str | None,
+    official: ExchangeEtfRecord | None,
+) -> str | None:
+    """按交易所官方目录给出资产类别；无法判定返回 None（交给名称规则）。"""
+    if official is None:
+        return None
+    if official.exchange == "SSE":
+        return SSE_SUBCLASS_ASSETS.get(official.sub_class or "")
+    if official.exchange == "SZSE":
+        category = official.investment_category
+        if category in SZSE_FIXED_INCOME_CATEGORIES:
+            return ASSET_EXCLUDED_FIXED_INCOME
+        if category in SZSE_OTHER_EXCLUDED_CATEGORIES:
+            # 深交所目录里可能混入 ABS/混合/其它；这些不属于目标权益资产。
+            return ASSET_EXCLUDED_OTHER
+        if category == "商品基金":
+            return ASSET_GOLD if _is_gold_asset(name) else ASSET_EXCLUDED_FUTURES
+        if category == "股票基金":
+            # 官方只保证"股票基金"；QDII/港股通仍由名称补判。
+            if _is_cross_border(name):
+                return ASSET_EXCLUDED_CROSS_BORDER
+            return ASSET_EQUITY
+    return None
+
+
 def classify_etf_asset(
     name: str | None,
     *,
     symbol: str | None = None,
     registry: "EtfAssetRegistry | None" = None,
+    official: ExchangeEtfRecord | None = None,
 ) -> str:
     """返回 ETF 的资产类别（``ASSET_*`` 之一）。
 
-    判定顺序：登记表显式覆盖 → 跨境 → 固收 → 黄金（放行）→ 期货商品 → REITs →
-    默认境内权益。先排跨境，保证"黄金QDII"不会因名称含黄金而被当成境内黄金资产。
+    判定顺序：登记表显式覆盖 → **交易所官方分类** → 名称规则
+    （跨境 → 固收 → 黄金放行 → 期货商品 → REITs → 默认境内权益）。
+    官方目录优先于名称，因为子类码/投资类别是交易所口径；官方无法判定时才
+    退回名称规则。先排跨境，保证"黄金QDII"不会因名称含黄金而被当成境内黄金。
     """
     if registry is not None and symbol is not None:
         override = registry.asset_classes.get(str(symbol))
         if override:
             return override
 
+    official_class = _official_asset_class(name, official)
+    if official_class is not None:
+        return official_class
+
     n = _norm_text(name)
-    if any(token in n for token in _DOMESTIC_EXCEPTIONS):
-        # 境内主题：跳过跨境判定，继续后面的固收/期货/权益判定。
-        pass
-    elif any(token.upper() in n for token in _CROSS_BORDER_TOKENS):
+    if _is_cross_border(name):
         return ASSET_EXCLUDED_CROSS_BORDER
 
     if any(token.upper() in n for token in _FIXED_INCOME_TOKENS):
         return ASSET_EXCLUDED_FIXED_INCOME
 
-    if any(token.upper() in n for token in _GOLD_TOKENS) and not any(
-        token.upper() in n for token in _GOLD_EQUITY_TOKENS
-    ):
+    if _is_gold_asset(name):
         return ASSET_GOLD
 
     if any(token.upper() in n for token in _FUTURES_TOKENS):
@@ -261,24 +335,31 @@ def tracking_identity(
     name: str | None,
     *,
     registry: "EtfAssetRegistry | None" = None,
+    official: ExchangeEtfRecord | None = None,
     enhanced_separate: bool = True,
 ) -> str:
     """返回 ETF 的跟踪指数身份（去重键）。
 
-    - 登记表 ``tracking_index[symbol]`` 优先；否则用 :func:`clean_etf_name` 的
-      清洗名称作为代理标识；
-    - 增强型 ETF 在 ``enhanced_separate=True`` 时加 ``增强|`` 前缀，使其与普通
-      ETF 分开去重（同指数的多只增强 ETF 仍彼此去重）。
+    - 增强型 ETF 在 ``enhanced_separate=True`` 时固定用 ``增强|<symbol>`` 作为
+      身份：同指数的多只增强 ETF **不再合并**，每只各自保留（它们不是同一只
+      产品的不同份额，而是各自独立的增强组合）；
+    - 其余 ETF：登记表 ``tracking_index[symbol]`` 优先；其次用交易所官方目录的
+      跟踪指数代码/名称；最后才用 :func:`clean_etf_name` 的清洗名称作代理。
     """
+    if enhanced_separate and _is_enhanced(name):
+        return f"增强|{symbol}"
     base: str | None = None
     if registry is not None:
         mapped = registry.tracking_index.get(str(symbol))
         if mapped:
             base = clean_etf_name(mapped) or str(mapped).strip()
+    if not base and official is not None:
+        if official.tracking_index_code:
+            base = official.tracking_index_code
+        elif official.tracking_index_name:
+            base = clean_etf_name(official.tracking_index_name)
     if not base:
         base = clean_etf_name(name) or _norm_text(name) or str(symbol)
-    if enhanced_separate and _is_enhanced(name):
-        return f"增强|{base}"
     return f"指数|{base}"
 
 
@@ -373,6 +454,19 @@ def load_etf_registry(path: str | Path | None = None) -> EtfAssetRegistry:
 INDEX_CACHE_KEY = "etf_dynamic_pool_index"
 
 
+class EtfPoolSelection(NamedTuple):
+    """某决策日的动态池结果（可像元组一样解包）。
+
+    - ``eligible_scope``：通过存在性、流动性、资产分类的**合格范围**，尚未做
+      跟踪指数去重与相关性聚类；月度检查可在这个更宽的范围内观察。
+    - ``representative_pool``：完成身份去重、暴露组聚类、组内限额后的最终代表池，
+      供策略打分选股。
+    """
+
+    eligible_scope: list[str]
+    representative_pool: list[str]
+
+
 @dataclass
 class EtfDynamicPoolIndex:
     """``panel`` 的一次性预计算索引；只存 ndarray，不持有 DataFrame。
@@ -386,14 +480,11 @@ class EtfDynamicPoolIndex:
     identities: dict[str, str] = field(default_factory=dict)
     asset_classes: dict[str, str] = field(default_factory=dict)
     dates: dict[str, np.ndarray] = field(default_factory=dict)
+    # 上市日：优先交易所官方 listingDate，缺失时回退首根 K 线日期。
+    listing_dates: dict[str, np.datetime64] = field(default_factory=dict)
     amounts: dict[str, np.ndarray] = field(default_factory=dict)
     pct_dates: dict[str, np.ndarray] = field(default_factory=dict)
     pct_values: dict[str, np.ndarray] = field(default_factory=dict)
-    # 按 dates 对齐的"正成交额"前缀和/计数（长度 = len(dates)+1）。代表选择用
-    # ``cum[cutoff] / count[cutoff]`` 得到**只含 date<=asof** 的历史日均成交额，
-    # 避免用整段面板（含未来）计算导致的前视。
-    amount_cumsum: dict[str, np.ndarray] = field(default_factory=dict)
-    amount_count: dict[str, np.ndarray] = field(default_factory=dict)
 
 
 def _asof_days(asof: str) -> np.datetime64:
@@ -401,6 +492,19 @@ def _asof_days(asof: str) -> np.datetime64:
         return np.datetime64(pd.Timestamp(str(asof)[:10]).date(), "D")
     except Exception as exc:
         raise ValueError(f"无效的 asof 日期: {asof!r}") from exc
+
+
+def _listing_date(
+    official: ExchangeEtfRecord | None,
+    first_bar: np.datetime64,
+) -> np.datetime64:
+    """官方上市日优先；无官方记录或日期非法时回退首根 K 线日期。"""
+    if official is not None and official.listing_date:
+        try:
+            return np.datetime64(pd.Timestamp(official.listing_date).date(), "D")
+        except Exception:  # noqa: BLE001 - 非法日期回退 K 线
+            pass
+    return first_bar
 
 
 def _aligned_column(
@@ -419,6 +523,7 @@ def build_etf_dynamic_pool_index(
     names: Mapping[str, str],
     *,
     registry: EtfAssetRegistry | None = None,
+    official: Mapping[str, ExchangeEtfRecord] | None = None,
     enhanced_separate: bool = True,
 ) -> EtfDynamicPoolIndex:
     """把 ``panel`` 预计算成 :class:`EtfDynamicPoolIndex`。
@@ -426,6 +531,10 @@ def build_etf_dynamic_pool_index(
     成交额只认 ``amount`` 列（口径是元）；缺列则该票无法通过流动性门槛，
     这里保留金额全 NaN，由发现阶段自然剔除。不拿 ``volume`` 冒充成交额——
     成交量与成交额单位不同，混用会把门槛变成不可解释的数字。
+
+    ``official`` 为交易所官方目录（见
+    :mod:`app.data_sources.exchange_etf_metadata`）：优先用于资产分类、跟踪
+    指数身份与上市日；缺失的标的自动退回名称规则与 K 线首日。
     """
     index = EtfDynamicPoolIndex()
     for symbol, payload in panel.items():
@@ -436,7 +545,10 @@ def build_etf_dynamic_pool_index(
             continue
 
         name = names.get(symbol)
-        asset_class = classify_etf_asset(name, symbol=symbol, registry=registry)
+        record = official.get(symbol) if official else None
+        asset_class = classify_etf_asset(
+            name, symbol=symbol, registry=registry, official=record
+        )
         if asset_class not in KEEP_ASSET_CLASSES:
             continue
 
@@ -457,39 +569,22 @@ def build_etf_dynamic_pool_index(
 
         amounts = _aligned_column(value_df, rows, "amount")
         pct = _aligned_column(value_df, rows, "pct_change")
-        positive = np.isfinite(amounts) & (amounts > 0)
-        index.amount_cumsum[symbol] = np.concatenate(
-            ([0.0], np.cumsum(np.where(positive, amounts, 0.0)))
-        )
-        index.amount_count[symbol] = np.concatenate(
-            ([0], np.cumsum(positive.astype(np.int64)))
-        )
 
         index.identities[symbol] = tracking_identity(
             symbol,
             name,
             registry=registry,
+            official=record,
             enhanced_separate=enhanced_separate,
         )
         index.asset_classes[symbol] = asset_class
         index.dates[symbol] = days
+        index.listing_dates[symbol] = _listing_date(record, days[0])
         index.amounts[symbol] = amounts
         pct_ok = np.isfinite(pct)
         index.pct_dates[symbol] = days[pct_ok]
         index.pct_values[symbol] = pct[pct_ok] / 100.0
     return index
-
-
-def _asof_history_amount(
-    index: EtfDynamicPoolIndex,
-    symbol: str,
-    cutoff: int,
-) -> float:
-    """截至 cutoff（不含）的历史日均正成交额，只使用 date<=asof 的数据。"""
-    count = int(index.amount_count[symbol][cutoff])
-    if count <= 0:
-        return 0.0
-    return float(index.amount_cumsum[symbol][cutoff]) / count
 
 
 def _returns_frame(
@@ -596,9 +691,9 @@ def _complete_link_groups(
 def _dedupe_by_identity(
     candidates: list[str],
     index: EtfDynamicPoolIndex,
-    history_amounts: Mapping[str, float],
+    selection_amounts: Mapping[str, float],
 ) -> list[str]:
-    """按跟踪指数身份去重，保留 as-of 历史成交额最高的代表。"""
+    """按跟踪指数身份去重，保留近 N 日成交均额最高的代表。"""
     best: dict[str, str] = {}
     for symbol in candidates:
         identity = index.identities.get(symbol, symbol)
@@ -606,9 +701,9 @@ def _dedupe_by_identity(
         if current is None:
             best[identity] = symbol
             continue
-        # 历史成交额高者优先；同额取代码更小者，保证可复现。
-        current_key = (-history_amounts.get(current, 0.0), current)
-        new_key = (-history_amounts.get(symbol, 0.0), symbol)
+        # 成交均额高者优先；同额取代码更小者，保证可复现。
+        current_key = (-selection_amounts.get(current, 0.0), current)
+        new_key = (-selection_amounts.get(symbol, 0.0), symbol)
         if new_key < current_key:
             best[identity] = symbol
     return sorted(best.values())
@@ -628,13 +723,15 @@ def discover_dynamic_etf_pool(
     corr_threshold: float = 0.9,
     max_per_group: int = 2,
     registry: EtfAssetRegistry | None = None,
+    official: Mapping[str, ExchangeEtfRecord] | None = None,
     enhanced_separate: bool = True,
     index: EtfDynamicPoolIndex | None = None,
-) -> list[str]:
-    """在 ``asof`` 时点发现全市场 ETF 动态候选池，返回有序 symbol 列表。
+) -> EtfPoolSelection:
+    """在 ``asof`` 时点发现全市场 ETF 动态池，返回合格范围与代表池。
 
-    输入窗口一律只读 ``date <= asof`` 的行，无前视。流程见模块文档。返回顺序按
-    历史成交额降序（同额按代码升序），便于复核与稳定回放。
+    输入窗口一律只读 ``date <= asof`` 的行，无前视。``eligible_scope`` 与
+    ``representative_pool`` 都按近 ``amount_window_days`` 成交均额降序
+    （同额按代码升序），便于复核与稳定回放。
     """
     pool_index = (
         index
@@ -643,42 +740,51 @@ def discover_dynamic_etf_pool(
             panel,
             names,
             registry=registry,
+            official=official,
             enhanced_separate=enhanced_separate,
         )
     )
     asof_d = _asof_days(asof)
 
     eligible: list[str] = []
-    history_amounts: dict[str, float] = {}
+    # 近 amount_window_days 个交易日的正成交额日均值：既作流动性门槛，也作后续
+    # 身份去重/组内代表排序的度量（不引入第二套成交额口径）。
+    selection_amounts: dict[str, float] = {}
     for symbol in pool_index.identities:
         dates = pool_index.dates[symbol]
         cutoff = int(np.searchsorted(dates, asof_d, side="right"))
         if cutoff == 0:
             continue
-        if int((asof_d - dates[0]).astype("int64")) < min_listing_days:
+        listed = pool_index.listing_dates.get(symbol, dates[0])
+        if int((asof_d - listed).astype("int64")) < min_listing_days:
             continue
         start = max(0, cutoff - amount_window_days)
         window = pool_index.amounts[symbol][start:cutoff]
         positive = window[np.isfinite(window) & (window > 0)]
         if positive.size < min_positive_days:
             continue
-        if float(positive.mean()) < min_avg_amount:
+        avg_amount = float(positive.mean())
+        if avg_amount < min_avg_amount:
             continue
         eligible.append(symbol)
-        history_amounts[symbol] = _asof_history_amount(pool_index, symbol, cutoff)
+        selection_amounts[symbol] = avg_amount
 
-    if not eligible:
-        return []
+    eligible_scope = sorted(
+        eligible,
+        key=lambda symbol: (-selection_amounts.get(symbol, 0.0), symbol),
+    )
+    if not eligible_scope:
+        return EtfPoolSelection([], [])
 
-    # 3) 跟踪指数身份去重（增强型已按身份前缀单独成组）。
-    deduped = _dedupe_by_identity(eligible, pool_index, history_amounts)
+    # 3) 跟踪指数身份去重（增强型按 symbol 单独成组）。
+    deduped = _dedupe_by_identity(eligible_scope, pool_index, selection_amounts)
     if len(deduped) <= 1:
-        return deduped
+        return EtfPoolSelection(eligible_scope, deduped)
 
     # 4) 相关性暴露组聚类。共同观测不足的配对不参与合并。
     returns = _returns_frame(pool_index, deduped, asof_d, corr_window_days)
     if returns.empty or len(returns.columns) <= 1:
-        return deduped
+        return EtfPoolSelection(eligible_scope, deduped)
     corr = returns.corr(min_periods=max(2, int(min_common_obs)))
     groups = _complete_link_groups(
         corr,
@@ -686,19 +792,19 @@ def discover_dynamic_etf_pool(
         threshold=corr_threshold,
     )
 
-    # 5) 每个暴露组最多保留 max_per_group 只，按历史成交额取代表。
+    # 5) 每个暴露组最多保留 max_per_group 只，按近 N 日成交均额取代表。
     selected: list[str] = []
     for group in groups:
         ranked = sorted(
             group,
-            key=lambda symbol: (-history_amounts.get(symbol, 0.0), symbol),
+            key=lambda symbol: (-selection_amounts.get(symbol, 0.0), symbol),
         )
         selected.extend(ranked[: max(1, int(max_per_group))])
 
     selected.sort(
-        key=lambda symbol: (-history_amounts.get(symbol, 0.0), symbol)
+        key=lambda symbol: (-selection_amounts.get(symbol, 0.0), symbol)
     )
-    return selected
+    return EtfPoolSelection(eligible_scope, selected)
 
 
 def discover_dynamic_etf_pool_details(
@@ -717,31 +823,40 @@ def discover_dynamic_etf_pool_details(
             panel,
             names,
             registry=kwargs.get("registry"),
+            official=kwargs.get("official"),
             enhanced_separate=bool(kwargs.get("enhanced_separate", True)),
         )
     )
-    members = discover_dynamic_etf_pool(panel, names, asof, index=pool_index, **kwargs)
+    selection = discover_dynamic_etf_pool(panel, names, asof, index=pool_index, **kwargs)
     asof_d = _asof_days(asof)
+    window_days = int(kwargs.get("amount_window_days", 120))
 
-    def _hist(symbol: str) -> float:
-        cutoff = int(
-            np.searchsorted(pool_index.dates[symbol], asof_d, side="right")
-        )
-        return _asof_history_amount(pool_index, symbol, cutoff)
+    def _window_avg(symbol: str) -> float:
+        dates = pool_index.dates[symbol]
+        cutoff = int(np.searchsorted(dates, asof_d, side="right"))
+        start = max(0, cutoff - window_days)
+        window = pool_index.amounts[symbol][start:cutoff]
+        positive = window[np.isfinite(window) & (window > 0)]
+        return float(positive.mean()) if positive.size else 0.0
 
-    return {
-        "asof": str(asof)[:10],
-        "count": len(members),
-        "members": [
+    def _rows(symbols: list[str]) -> list[dict[str, Any]]:
+        return [
             {
                 "symbol": symbol,
                 "name": names.get(symbol, ""),
                 "identity": pool_index.identities.get(symbol, ""),
                 "asset_class": pool_index.asset_classes.get(symbol, ""),
-                "history_amount": _hist(symbol),
+                "avg_amount": _window_avg(symbol),
             }
-            for symbol in members
-        ],
+            for symbol in symbols
+        ]
+
+    return {
+        "asof": str(asof)[:10],
+        "eligible_count": len(selection.eligible_scope),
+        "count": len(selection.representative_pool),
+        "eligible_scope": _rows(selection.eligible_scope),
+        "representative_pool": _rows(selection.representative_pool),
         "index_size": len(pool_index.identities),
     }
 
@@ -753,9 +868,10 @@ def etf_dynamic_pool_meta() -> dict[str, object]:
         "listing_min_days": 182,
         "liquidity": ">=60 positive-amount days and avg amount >= 5,000,000 in last 120 sessions",
         "asset_classes_kept": sorted(KEEP_ASSET_CLASSES),
-        "identity": "registry tracking_index > cleaned name; enhanced prefixed separately",
+        "identity": "registry tracking_index > official index code > cleaned name; enhanced = 增强|<symbol>",
+        "official_metadata": "app.data_sources.exchange_etf_metadata (SSE/FUND_LIST, SZSE fund_etf + 1000_lf)",
         "correlation": "120-day daily returns, pairwise complete obs >= 60, complete-linkage at 0.9",
         "group_cap": 2,
-        "representative": "highest as-of historical average amount",
+        "representative": "highest average amount in the last 120 trading sessions",
         "reused_by": ("etf_rotation_dynamic",),
     }
