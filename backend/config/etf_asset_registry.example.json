@@ -1,0 +1,16 @@
+{
+  "_comment": "可选 ETF 登记表（历史档案）模板。复制为 etf_asset_registry.json 后按需填写；文件不存在时策略只用名称规则。",
+  "tracking_index": {
+    "510300": "沪深300",
+    "510500": "中证500",
+    "159915": "创业板"
+  },
+  "asset_class": {
+    "513100": "excluded_cross_border",
+    "511010": "excluded_fixed_income",
+    "159985": "excluded_futures"
+  },
+  "symbols": {
+    "518880": {"tracking_index": "上海金", "asset_class": "gold"}
+  }
+}

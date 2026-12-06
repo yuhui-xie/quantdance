@@ -1,0 +1,186 @@
+# ETF 全市场动态轮动策略说明
+
+`etf_rotation_dynamic` 是横截面共享资金策略：**每个决策日从全市场 ETF 自动发现
+候选池，而不是使用固定的行业清单**，再在池内按动量斜率排序做月度轮动。
+
+实现代码：
+
+- 策略：`backend/app/strategies/cross_section/etf_rotation_dynamic.py`
+- 选池：`backend/app/strategies/cross_section/etf_dynamic_pool.py`
+
+与现有 `etf_rotation` 的区别：
+
+| | `etf_rotation` | `etf_rotation_dynamic` |
+| --- | --- | --- |
+| 默认池 | `config/etf_core_pool.json` 静态精选池 | `universe="etf_market"` 全市场 ETF |
+| 池成员发现 | 可选 `pool_discovery`（9 大类，每方向 ≤2） | 流动性 → 资产分类 → 跟踪指数去重 → 相关性暴露组 |
+| 去重口径 | 按行业方向 | 按**跟踪指数身份**（未知用清洗名称） |
+| 组内上限 | 每方向 2 只 | 每个相关性暴露组 2 只 |
+| 典型池规模 | ≤90 | 通常上百只 |
+
+## 1. 选池流程
+
+每个决策日 `asof`，只读取 `date <= asof` 的 K 线，窗口按交易日截断，无前视。
+
+```
+全市场 ETF 面板（universe=etf_market，一次载入全历史）
+        │
+        ▼
+1. 存在性     上市满 pool_min_listing_days（默认 182 自然日）
+2. 流动性     近 120 个交易日中，正成交额日 ≥60 天
+              且该窗口正成交额日均值 ≥500 万元
+3. 资产分类   排除跨境 / 固收 / 期货商品 / REITs
+              保留境内权益（宽基/行业/主题）与黄金
+4. 身份去重   每个跟踪指数身份只留 1 只（历史成交额最高）
+              未知指数 → 清洗后的名称；增强型 → 单独身份
+5. 暴露组     近 120 日日收益两两相关（共同观测 ≥60 才计算）
+              以 0.9 为阈值的完整连接聚类
+6. 组内限额   每个暴露组最多 2 只，按历史成交额取代表
+        │
+        ▼
+动态候选池（通常上百只）→ 动量斜率 z 值 → top_n
+```
+
+### 1.1 流动性
+
+- `pool_min_listing_days`（默认 182）：首根 K 线距 `asof` 的自然日数。用自然日而非
+  交易日，与"上市满 6 个月"的业务口径一致。
+- `pool_amount_window_days`（120）：流动性窗口的交易日数。
+- `pool_min_positive_days`（60）：窗口内**正成交额**的交易日数下限，用来剔除长期
+  停牌 / 上市不足额 / 几乎无成交的僵尸 ETF。
+- `pool_min_avg_amount`（5,000,000）：窗口内正成交额的日均值下限（单位：元）。
+  成交额只认 `amount` 列，不拿 `volume` 换算或顶替——成交量与成交额单位不同，
+  混用会让门槛变成不可解释的数字。缺 `amount` 的标的自然被剔除。
+
+### 1.2 资产分类
+
+优先使用登记表（见 §3）的显式 `asset_class`；否则按名称关键词判定，顺序为：
+
+1. **跨境**：`QDII`、`纳斯达克/纳指`、`标普`、`恒生/港股/中概`、`日经/德国/法国/
+   欧洲/越南/印度/沙特…`、`海外/全球/亚太` 等；
+2. **固收**：`债/国债/可转债/转债/政金/信用债/城投`、`货币/存单/短融/理财/逆回购`
+   等。刻意不把裸"现金"当固收，避免误伤"自由现金流"权益 ETF；
+3. **黄金**：名称含 `黄金/上海金` 的现货/商品类保留为黄金资产；`黄金股/黄金产业`
+   归权益（仍保留）；
+4. **期货商品**：`期货/豆粕/能源化工/原油/商品/白银/天然气` 等；
+5. **REITs**：`REIT`；
+6. 其余归**境内权益**。
+
+`跨境支付` 是 A 股支付产业链主题，不是跨境品种，已做例外放行。
+
+### 1.3 跟踪指数身份去重
+
+去重键优先级：
+
+1. 登记表 `tracking_index[symbol]`（人工/历史档案的指数身份）；
+2. 否则用**清洗后的名称**代理。
+
+名称清洗会去掉括号内容、`ETF` 及其后份额/联接后缀、常见基金公司前缀（华夏、
+易方达、华泰柏瑞…）、尾部份额类别字母，并归一常见指数写法
+（如 `中证A500 → A500`、`创业板指 → 创业板`）。
+
+因此"华夏沪深300ETF""易方达沪深300ETF""300ETF增强"中，前两只合并为
+`指数|沪深300`；增强型默认得到 `增强|沪深300`，**单独成组**，不与普通 ETF 合并
+（`pool_enhanced_separate=false` 可关闭该行为）。
+
+同一身份下保留**截至 asof 的历史日均成交额**最高的一只；同额时取代码更小者，
+保证可复现。历史成交额只用 `date <= asof` 的数据（面板索引里按日累计前缀和），
+不使用未来成交额。
+
+### 1.4 相关性暴露组
+
+- 用去重后候选近 `pool_corr_window_days`（120）个交易日的日收益；
+- 两两 Pearson 相关，**共同观测不足 `pool_min_common_obs`（60）的配对不参与计算**
+  （留作缺失，不猜测）；
+- 以 `pool_corr_threshold`（0.9）做**完整连接（complete-linkage）聚类**：两个簇
+  只有在**所有交叉配对**都 ≥ 阈值时才合并。不能用"有一条边就连通"的单连接代替，
+  否则一条相关链的两端会被错误并进同一组；
+- 每个暴露组最多保留 `pool_max_per_group`（2）只，按截至 asof 的历史日均成交额
+  取代表（同样只读 `date <= asof` 的数据）。
+
+这一步把"名字不同但涨跌几乎同步"的品种（例如不同指数公司编制的同风格宽基、同一
+产业的不同主题 ETF）收敛成一组，避免组内重复押注；同时不预设行业，能自然纳入
+新上市的主题 ETF。
+
+## 2. 池内轮动
+
+池内成员通过 `asof_tradeable_row`（非停牌、非涨跌停）与
+`len(history) >= slope_days` 后，计算近 `slope_days`（60）根收盘价归一化后的
+最小二乘回归斜率 × R²，取当日池内横截面 z 值排序，等权持有 `top_n`（默认 5）只。
+
+- `rotate_threshold`（默认 1.0）：1.0 为纯按得分轮动；调小可增加惰性、减少换手。
+- 决策日由 `decision_frequency`（默认 `monthly`）统一控制，锚定自然月，见
+  `strategy-guide.md` 的公共说明。
+
+## 3. 可选登记表（历史档案）
+
+默认读取 `backend/config/etf_asset_registry.json`；文件不存在时仅用名称规则。
+也可以通过 `strategy_params.pool_registry_path` 指定其他路径（显式指定但不
+存在会报错，不静默忽略）。
+
+格式（字段均可选）：
+
+```json
+{
+  "tracking_index": {
+    "510300": "沪深300",
+    "159915": "创业板"
+  },
+  "asset_class": {
+    "513100": "excluded_cross_border",
+    "159985": "excluded_futures"
+  },
+  "symbols": {
+    "510300": {"tracking_index": "沪深300", "asset_class": "equity"}
+  }
+}
+```
+
+`asset_class` 可用值：`equity`、`gold`、`excluded_cross_border`、
+`excluded_fixed_income`、`excluded_futures`、`excluded_reit`。
+参考模板：`backend/config/etf_asset_registry.example.json`。
+
+## 4. 参数
+
+继承 `DecisionFrequencyParams`（`decision_frequency` / `decision_every_n` /
+`decision_anchor` / `decision_month_nth` / `decision_warmup`）。
+
+| 参数 | 默认 | 含义 |
+| --- | --- | --- |
+| `top_n` | 5 | 等权持有数量 |
+| `slope_days` | 60 | 动量斜率回归窗口 |
+| `rotate_threshold` | 1.0 | 轮动惰性阈值 |
+| `pool_min_listing_days` | 182 | 上市时长门槛（自然日） |
+| `pool_amount_window_days` | 120 | 流动性窗口（交易日） |
+| `pool_min_positive_days` | 60 | 窗口内最少正成交额日数 |
+| `pool_min_avg_amount` | 5,000,000 | 窗口内正成交额日均值下限（元） |
+| `pool_corr_window_days` | 120 | 相关性窗口（交易日） |
+| `pool_min_common_obs` | 60 | 配对相关的最少共同观测 |
+| `pool_corr_threshold` | 0.9 | 完整连接聚类阈值 |
+| `pool_max_per_group` | 2 | 每个暴露组最多保留数 |
+| `pool_enhanced_separate` | true | 增强型是否单独成组 |
+| `pool_registry_path` | null | 可选登记表路径 |
+| `exclude_limit` / `exclude_suspended` / `limit_pct_threshold` | true / true / 9.5 | 池内可交易过滤 |
+
+## 5. 运行
+
+全市场选池需要足够大的 `max_universe`，否则 ETF 面板会先被请求层截断，
+选池只在截断后的子集内进行（策略会在面板 <300 只时向 stderr 提示）。
+
+```bash
+cd backend
+python -m app.script backtest --request examples/cross_section/backtest_shared_etf_rotation_dynamic_v2.json
+
+# 或直接命令行（建议给足 max-universe）
+python -m app.script backtest --strategy etf_rotation_dynamic --mode universe \
+  --universe etf_market --start-date 2020-01-01 --end-date 2026-09-30 \
+  --max-universe 3000 --report out/etf_dynamic.html
+```
+
+## 6. 注意
+
+- ETF 日线来自 `a_stock_data`（mootdx，前复权）；`data_source=quantdb` 时 ETF 只有
+  不复权日线，折算日会出现成倍跳空，跨折算日的收益/回撤不可用。
+- 面板一次性载入全市场全历史，首次运行较慢；之后走本地 K 线缓存。
+- 选池结果默认随回测落盘到 `out/pool_etf_rotation_dynamic_*.json`
+  （`source=dynamic_pool`），可逐月核对成员与规模。

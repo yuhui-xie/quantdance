@@ -1,0 +1,42 @@
+{
+  "strategy_id": "etf_rotation_dynamic",
+  "mode": "universe",
+  "data_source": "a_stock_data",
+  "universe": "etf_market",
+  "start_date": "2020-01-01",
+  "end_date": "2026-09-30",
+  "initial_cash": 100000,
+  "commission": 0.0003,
+  "min_commission": 5.0,
+  "slippage": 0.001,
+  "lot_size": 100,
+  "max_universe": 3000,
+  "execution_timing": "next_day_open",
+  "use_cache": true,
+  "force_refresh": false,
+  "max_workers": 6,
+  "strategy_params": {
+    "decision_frequency": "monthly",
+    "decision_anchor": "start",
+    "top_n": 5,
+    "slope_days": 60,
+    "rotate_threshold": 1.0,
+    "pool_min_listing_days": 182,
+    "pool_amount_window_days": 120,
+    "pool_min_positive_days": 60,
+    "pool_min_avg_amount": 5000000,
+    "pool_corr_window_days": 120,
+    "pool_min_common_obs": 60,
+    "pool_corr_threshold": 0.9,
+    "pool_max_per_group": 2,
+    "pool_enhanced_separate": true,
+    "exclude_limit": true,
+    "exclude_suspended": true,
+    "limit_pct_threshold": 9.5
+  },
+  "output_options": {
+    "output": "out/backtest_shared_etf_rotation_dynamic_v2.json",
+    "report": "out/backtest_shared_etf_rotation_dynamic_v2.html",
+    "json": true
+  }
+}

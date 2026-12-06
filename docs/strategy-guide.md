@@ -210,6 +210,7 @@ weekly/biweekly/monthly 均锚定日历周期而非回测起始日，回测结�
 | `limit_up_pullback` | 涨停回落埋伏 | 涨停事件 + 低位整理 | [limit-up-pullback-strategy.md](./limit-up-pullback-strategy.md) |
 | `order_inflection` | 订单开工拐点 | 合同负债→毛利→现金流→存货五步法 | [order-inflection-strategy.md](./order-inflection-strategy.md) |
 | `etf_rotation` | ETF 动量轮动 | LLT 拟合趋势（斜率×R²）最强，可选 VPT 量价确认，惰性调仓降低轮动频率 | [etf-rotation-strategy.md](./etf-rotation-strategy.md) |
+| `etf_rotation_dynamic` | ETF 全市场动态轮动 | 全市场自动选池：流动性+资产分类+跟踪指数去重+相关性暴露组，池内斜率 z 值月度轮动 | [etf-rotation-dynamic-strategy.md](./etf-rotation-dynamic-strategy.md) |
 | `etf_rotation_3factor` | 三因子ETF轮动 | 乖离+斜率+效率三因子加权评分，1.5×阈值防抖 | [etf-rotation-3factor-strategy.md](./etf-rotation-3factor-strategy.md) |
 | `etf_filter` | ETF 动态池筛选 | 从历史时点存在的 ETF 池按流动性筛一批，可选行业均衡 | [etf-filter-strategy.md](./etf-filter-strategy.md) |
 | `cyclical_rotation` | 顺周期行业轮动 | 商品信号驱动的有色/能源/农业轮动 | [cyclical-rotation-strategy.md](./cyclical-rotation-strategy.md) |
@@ -234,6 +235,8 @@ python -m app.script backtest --request examples/backtest_shared_small_cap_zz399
 python -m app.script backtest --request examples/backtest_shared_small_cap_zz399101.json --no-pool-dump
 # 或指定落盘路径
 python -m app.script backtest --strategy etf_rotation --pool-dump out/etf_pool_trace.json
+# 全市场 ETF 动态选池（务必给足 max-universe，否则面板会被截断）
+python -m app.script backtest --request examples/cross_section/backtest_shared_etf_rotation_dynamic_v2.json
 ```
 
 ## 三、如何选择与组合策略
