@@ -185,6 +185,7 @@ weekly/biweekly/monthly 均锚定日历周期而非回测起始日，回测结�
 | `coal_etf_bb_chop` | 煤炭ETF 周线布林+CHOP | 周线趋势/超跌 | [coal-etf-bb-chop-strategy.md](./coal-etf-bb-chop-strategy.md) |
 | `coal_etf_bb_chop_bounce` | 煤炭ETF 周线下轨反弹+CHOP | 周线均值回归 | [coal-etf-bb-chop-bounce-strategy.md](./coal-etf-bb-chop-bounce-strategy.md) |
 | `coal_etf_mfi` | 煤炭ETF 日线MFI | 日线超卖超买 | [coal-etf-mfi-strategy.md](./coal-etf-mfi-strategy.md) |
+| `coal_etf_mfi_main` | 煤炭ETF 日线MFI主线版 | 日线超卖超买（T+1 开盘） | [coal-etf-mfi-main-strategy.md](./coal-etf-mfi-main-strategy.md) |
 | `coal_etf_mfi_trend` | 煤炭ETF 日线MFI超卖+趋势突破双入场 | 日线超卖+趋势突破 | [coal-etf-mfi-trend-strategy.md](./coal-etf-mfi-trend-strategy.md) |
 | `donchian_breakout` | 唐奇安突破 | 趋势突破 | [donchian-breakout-strategy.md](./donchian-breakout-strategy.md) |
 | `rsi_reversal` | RSI 反转 | 振荡反转 | [rsi-reversal-strategy.md](./rsi-reversal-strategy.md) |
