@@ -240,8 +240,23 @@ score = Z(M40) − 0.1 × Z(M20) − 0.1 × Z(LOG(5日均额/10日均额))
 不因 K 线不够把新上市 ETF 挡在池外。
 
 - `rotate_threshold`（默认 1.0）：1.0 为纯按得分轮动；调小可增加惰性、减少换手。
-- 决策日由 `decision_frequency`（默认 `monthly`）统一控制，锚定自然月，见
-  `strategy-guide.md` 的公共说明。
+- 决策日由 `decision_frequency`（默认 `monthly`）统一控制，锚定自然月；本策略
+  `decision_anchor` 默认 `start`（月初首个交易日），与月初锁池一致。
+
+### 2.4 月初保持旧仓（高相关不换名）
+
+月初新目标**非现金**且与旧仓**不同跟踪指数**时，若以下条件全部满足，则保持旧仓、
+不轮动到新目标：
+
+1. 旧仓可观察（有行情、M40/M20 可算）；
+2. 旧仓 `M40 > 0` 且 `M20 > 0`；
+3. 旧仓收盘价 ≥ `MA40`（近 40 日均价）；
+4. 旧仓**未过滤公平分** ≥ 第一名综合分 − 0.5；
+5. 新旧近 120 日收益相关性 ≥ 0.9，且重叠观测 ≥ 60 日。
+
+满足时把第一名替换为旧仓（`top_n=1` 即本月继续持有旧仓），诊断行标
+`role=keep_old`、`replaced=<新目标>`、`corr_new`、`overlap_days`、`ma40`。
+旧仓不受 RSRS 门控约束（该规则的条件独立于 RSRS）。
 
 ## 3. 可选登记表（历史档案）
 
@@ -291,7 +306,12 @@ score = Z(M40) − 0.1 × Z(M20) − 0.1 × Z(LOG(5日均额/10日均额))
 | `require_positive_score` / `min_score` | true / 0.0 | 综合分下限 |
 | `rsrs_gate` | true | 选出后 RSRS 门控 |
 | `rsrs_regression_days` / `rsrs_zscore_days` | 18 / 120 | RSRS 回归窗与标准分窗 |
-| `rsrs_threshold` | -0.5 | RSRS 必须严格大于该值 |
+| `rsrs_threshold` | -0.5 | RSRS 必须严格大于该值（数据不足放行） |
+| `keep_old_enabled` | true | 月初高相关时保持旧仓 |
+| `keep_old_corr_window` / `keep_old_min_overlap` | 120 / 60 | 新旧相关性窗口与最少重叠 |
+| `keep_old_corr_threshold` | 0.9 | 新旧收益相关性阈值 |
+| `keep_old_score_gap` | 0.5 | 旧仓公平分允许落后第一名的分差 |
+| `keep_old_ma_days` | 40 | 旧仓收盘价比较的均线窗口 |
 | `pool_min_listing_days` | 182 | 上市时长门槛（自然日） |
 | `pool_amount_window_days` | 120 | 流动性窗口（交易日） |
 | `pool_min_positive_days` | 60 | 窗口内最少正成交额日数 |

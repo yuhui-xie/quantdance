@@ -23,7 +23,10 @@
    买入前还要求 40 日原始
    斜率>0、20 日年化波动≤40%、近 10 日涨幅≤10%，且综合分>0；
 6. **RSRS 门控**：选出的 top-N 逐票要求 ``RSRS(18,120) > -0.5``，否则不买入、
-   不顺位递补（top_n=1 时即空仓）。
+   不顺位递补（top_n=1 时即空仓）；数据不足（None）放行；
+7. **月初保持旧仓**：新目标非现金且与旧仓不同指数时，若旧仓 M40/M20>0、
+   收盘≥MA40、未过滤公平分≥第一名-0.5、新旧 120 日收益相关≥0.9（重叠≥60 日），
+   则保持旧仓，不轮动到新目标。
 
 选池接口返回 ``(eligible_scope, representative_pool)``：前者是尚未身份去重/聚类的
 合格范围，后者是最终代表池；前者同时作为标准化全域。每个自然月第一次调用时以
@@ -42,9 +45,10 @@ from __future__ import annotations
 
 import bisect
 import sys
-from typing import Any
+from typing import Any, Literal
 
 import numpy as np
+import pandas as pd
 from pydantic import Field
 
 from app.data_sources.exchange_etf_metadata import load_exchange_etf_metadata
@@ -89,6 +93,10 @@ FAIR_SCORE_CACHE_KEY = "etf_rotation_dynamic_fair_scores"
 
 
 class EtfDynamicRotationParams(DecisionFrequencyParams):
+    decision_anchor: Literal["start", "end"] = Field(
+        "start",
+        description="月度决策锚点：本策略默认月初首个交易日（与月初锁池一致）",
+    )
     top_n: int = Field(
         1, ge=1, le=100, description="等权持有的 ETF 数量（按综合分排序）"
     )
@@ -166,6 +174,31 @@ class EtfDynamicRotationParams(DecisionFrequencyParams):
     )
     rsrs_threshold: float = Field(
         -0.5, description="RSRS 门控阈值：必须严格大于该值"
+    )
+
+    # ---- 月初新目标与旧仓高度相关时的"保持旧仓"规则 ----
+    keep_old_enabled: bool = Field(
+        True,
+        description=(
+            "月初新目标非现金且与旧仓不同指数时，若旧仓 M40/M20>0、收盘>=MA40、"
+            "未过滤公平分>=第一名-0.5、且新旧 120 日收益相关>=0.9（重叠>=60 日），"
+            "则保持旧仓，不轮动到新目标。"
+        ),
+    )
+    keep_old_corr_window: int = Field(
+        120, ge=20, le=504, description="新旧收益相关性的回看交易日数"
+    )
+    keep_old_min_overlap: int = Field(
+        60, ge=2, le=504, description="新旧收益相关所需的最少重叠观测日数"
+    )
+    keep_old_corr_threshold: float = Field(
+        0.9, ge=0.0, le=1.0, description="新旧收益相关性阈值"
+    )
+    keep_old_score_gap: float = Field(
+        0.5, ge=0.0, description="旧仓公平分允许落后第一名的最大分差"
+    )
+    keep_old_ma_days: int = Field(
+        40, ge=2, le=504, description="旧仓收盘价比较的均线窗口（MA40）"
     )
 
     # ---- 动态池 ----
@@ -550,6 +583,114 @@ def _rsrs_gate(
     return allowed
 
 
+def _daily_return_series(value_df: Any, asof: str) -> pd.Series:
+    """取截至 asof 的日收益序列（小数，日期索引）；优先用面板的 pct_change。"""
+    if value_df is None or getattr(value_df, "empty", True):
+        return pd.Series(dtype=float)
+    if "date" not in value_df.columns:
+        return pd.Series(dtype=float)
+    cols = ["date"] + [
+        c for c in ("pct_change", "close") if c in value_df.columns
+    ]
+    frame = value_df.loc[
+        value_df["date"].astype(str).str[:10] <= str(asof)[:10], cols
+    ].copy()
+    frame["date"] = pd.to_datetime(frame["date"], errors="coerce")
+    frame = (
+        frame.dropna(subset=["date"])
+        .sort_values("date")
+        .drop_duplicates("date", keep="last")
+    )
+    if "pct_change" in frame.columns:
+        values = pd.to_numeric(frame["pct_change"], errors="coerce") / 100.0
+    else:
+        values = pd.to_numeric(frame["close"], errors="coerce").pct_change()
+    series = pd.Series(values.to_numpy(dtype=float), index=frame["date"])
+    return series.dropna()
+
+
+def _return_correlation(
+    old_value: Any,
+    new_value: Any,
+    asof: str,
+    window: int,
+    min_obs: int,
+) -> tuple[float | None, int]:
+    """新旧标的近 ``window`` 日收益相关；重叠不足 ``min_obs`` 返回 (None, n)。"""
+    old_ret = _daily_return_series(old_value, asof)
+    new_ret = _daily_return_series(new_value, asof)
+    if old_ret.empty or new_ret.empty:
+        return None, 0
+    joined = pd.concat(
+        [old_ret.rename("old"), new_ret.rename("new")],
+        axis=1,
+        join="inner",
+    ).dropna().tail(window)
+    if len(joined) < min_obs:
+        return None, len(joined)
+    corr = float(joined["old"].corr(joined["new"]))
+    if not np.isfinite(corr):
+        return None, len(joined)
+    return corr, len(joined)
+
+
+def _keep_old_candidate(
+    old_symbol: str,
+    new_symbol: str,
+    asof: str,
+    ctx: CrossSectionContext,
+    params: EtfDynamicRotationParams,
+    stats: dict[str, tuple[float, float]],
+    fair_scores: dict[str, float],
+) -> dict[str, Any] | None:
+    """判断旧仓是否满足"月初保持"条件；满足则返回诊断信息，否则 None。"""
+    payload = ctx.panel.get(old_symbol)
+    old_value = payload.get("value") if payload else None
+    raw = _raw_factors(old_value, asof, params)
+    if raw is None:
+        return None
+    if raw["m40"] <= 0 or raw["m20"] <= 0:
+        return None
+    closes = raw["closes"]
+    if len(closes) < params.keep_old_ma_days:
+        return None
+    ma = float(closes[-params.keep_old_ma_days:].mean())
+    if float(closes[-1]) < ma:
+        return None
+
+    index = _pool_index(ctx, params)
+    old_identity = index.identities.get(old_symbol)
+    new_identity = index.identities.get(new_symbol)
+    if old_identity is not None and old_identity == new_identity:
+        return None  # 同一指数不算"新旧不同指数"
+
+    new_payload = ctx.panel.get(new_symbol)
+    new_value = new_payload.get("value") if new_payload else None
+    corr, overlap = _return_correlation(
+        old_value,
+        new_value,
+        asof,
+        params.keep_old_corr_window,
+        params.keep_old_min_overlap,
+    )
+    if corr is None or corr < params.keep_old_corr_threshold:
+        return None
+
+    score = fair_scores.get(old_symbol)
+    if score is None:
+        score = _composite_score(raw, stats, params)[0]
+    return {
+        "symbol": old_symbol,
+        "raw": raw,
+        "ma": ma,
+        "close": float(closes[-1]),
+        "score": score,
+        "corr": corr,
+        "overlap": overlap,
+        "new_symbol": new_symbol,
+    }
+
+
 def select_etf_dynamic_rotation(
     asof: str,
     ctx: CrossSectionContext,
@@ -654,6 +795,72 @@ def select_etf_dynamic_rotation(
         selected = _rsrs_gate(selected, ctx, asof, params, by_symbol)
         ctx.cache[HOLDINGS_CACHE_KEY] = list(selected)
 
+    # 月初保持旧仓：新目标非现金、与旧仓不同指数，但两者高度相关且旧仓仍健康时，
+    # 不为了"换一个名字"而轮动。旧仓的公平分不做买入过滤，只要求不落后第一名太多。
+    if (
+        params.keep_old_enabled
+        and selected
+        and held
+        and str(asof)[:10] == _month_first_trading_day(ctx, asof)
+    ):
+        score_by = {c["symbol"]: float(c["score"]) for c in candidates}
+        score_by.update(fair_scores)
+        first_new = selected[0]
+        new_score = score_by.get(first_new)
+        kept: dict[str, Any] | None = None
+        if new_score is not None:
+            for old_symbol in held:
+                if old_symbol == first_new or old_symbol in selected:
+                    continue
+                info = _keep_old_candidate(
+                    old_symbol,
+                    first_new,
+                    asof,
+                    ctx,
+                    params,
+                    stats,
+                    fair_scores,
+                )
+                if info is None:
+                    continue
+                if info["score"] < new_score - params.keep_old_score_gap:
+                    continue
+                if kept is None or info["score"] > kept["score"]:
+                    kept = info
+        if kept is not None:
+            old_symbol = kept["symbol"]
+            selected = [
+                old_symbol
+            ] + [s for s in selected if s != first_new and s != old_symbol]
+            ctx.cache[HOLDINGS_CACHE_KEY] = list(selected)
+            diagnostic = {
+                "m40": kept["raw"]["m40"],
+                "m20": kept["raw"]["m20"],
+                "amount_log": kept["raw"]["amount_log"],
+                "ma40": kept["ma"],
+                "corr_new": kept["corr"],
+                "overlap_days": kept["overlap"],
+                "role": "keep_old",
+                "replaced": first_new,
+            }
+            existing = next(
+                (c for c in candidates if c["symbol"] == old_symbol), None
+            )
+            if existing is not None:
+                existing.update(diagnostic)
+            else:
+                candidates.append(
+                    {
+                        "symbol": old_symbol,
+                        "name": ctx.names.get(old_symbol, ""),
+                        "asof": str(asof)[:10],
+                        "close": kept["close"],
+                        "score": kept["score"],
+                        "rank": len(candidates) + 1,
+                        **diagnostic,
+                    }
+                )
+
     selected_set = set(selected)
     for cand in candidates:
         cand["selected"] = cand["symbol"] in selected_set
@@ -696,7 +903,8 @@ STRATEGY = CrossSectionStrategySpec(
         "做标准化，再按 "
         "Z(M40)−0.1Z(M20)−0.1Z(LOG 5/10 日成交均额比) 选 top-N；叠加 40 日原始斜率>0、"
         "20 日年化波动≤40%、近 10 日涨幅≤10%、综合分>0，选出后再过 RSRS(18,120)>-0.5 "
-        "门控，不达标空仓（数据不足放行）。"
+        "门控，不达标空仓（数据不足放行）；月初新目标与旧仓不同指数但高度相关、"
+        "旧仓仍健康且公平分不落后时保持旧仓。"
     ),
     params_model=EtfDynamicRotationParams,
     select=select_etf_dynamic_rotation,
