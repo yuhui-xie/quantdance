@@ -98,7 +98,8 @@ _CROSS_BORDER_TOKENS: tuple[str, ...] = (
     "美股", "纳指", "纳斯达克", "标普", "道琼斯", "德国", "法国", "欧洲",
     "欧股", "越南", "印度", "韩国", "中韩", "新加坡", "泰国", "东南亚",
     "巴西", "沙特", "港股", "港股通", "恒生", "恒指", "中概", "香港",
-    "沪港深", "沪深港", "深港", "H股", "MSCI", "国际",
+    "沪港深", "沪深港", "深港", "H股", "MSCI",
+    # 注意：不收录裸"国际"——"MSCI中国A股国际通"是境内 A 股通道，会被误杀。
     "新兴亚洲", "亚洲", "东盟", "台湾", "英国", "澳大利亚", "澳洲",
     "加拿大", "瑞士", "金砖",
 )
@@ -149,17 +150,27 @@ def _norm_text(name: str | None) -> str:
     return text.upper()
 
 
+def _is_a_share_text(n: str) -> bool:
+    """是否为 A 股口径的文本（含 A股 / A50互联互通 / MSCI CHINA A 等写法）。"""
+    return (
+        "A股" in n
+        or "A50互联互通" in n
+        or "MSCICHINAA" in n
+        or ("MSCI" in n and "A50" in n)
+    )
+
+
 def _is_cross_border(name: str | None) -> bool:
     """名称是否指向跨境品种；境内例外（如跨境支付）不算。
 
-    若名称含 "A股"，先剔除 标普/恒生/MSCI 再判：这些词此时只是指数系列名，
-    例如 "标普中国A股红利" "MSCI中国A股" "恒生A股" 都是境内 A 股标的。
-    其余跨境词（港股/沪深港/亚洲…）仍照常生效。
+    若名称是 A 股口径，先剔除 标普/恒生/MSCI 再判：这些词此时只是指数系列名，
+    例如 "标普中国A股红利" "MSCI中国A股" "MSCI中国A50互联互通" "恒生A股"
+    都是境内 A 股标的。其余跨境词（港股/沪深港/亚洲…）仍照常生效。
     """
     n = _norm_text(name)
     if any(token in n for token in _DOMESTIC_EXCEPTIONS):
         return False
-    if "A股" in n:
+    if _is_a_share_text(n):
         for token in _A_SHARE_IGNORED_CROSS_TOKENS:
             n = n.replace(token.upper(), "")
     return any(token.upper() in n for token in _CROSS_BORDER_TOKENS)
@@ -195,8 +206,11 @@ def _official_asset_class(
             # 东财 FTYPE=指数型-海外股票 的兜底分类。
             return ASSET_EXCLUDED_CROSS_BORDER
         if category == "股票基金":
-            # 官方只保证"股票基金"；QDII/港股通仍由名称补判。
-            if _is_cross_border(name):
+            # 官方只保证"股票基金"；跨境由 ETF 名称或**跟踪指数名称**补判
+            # （深市很多"中证沪港深…"产品的短名不含跨境词）。
+            if _is_cross_border(name) or _is_cross_border(
+                official.tracking_index_name
+            ):
                 return ASSET_EXCLUDED_CROSS_BORDER
             return ASSET_EQUITY
     return None
@@ -220,6 +234,11 @@ def classify_etf_asset(
         override = registry.asset_classes.get(str(symbol))
         if override:
             return override
+
+    # 跟踪指数名称是跨境判定的重要旁证：深市不少"中证沪港深…"产品的
+    # ETF 短名不含跨境词，只有指数名称能识别出来。
+    if official is not None and _is_cross_border(official.tracking_index_name):
+        return ASSET_EXCLUDED_CROSS_BORDER
 
     official_class = _official_asset_class(name, official)
     if official_class is not None:
