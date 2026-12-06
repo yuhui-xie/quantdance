@@ -167,12 +167,17 @@ SZSE `投资类别`：`债券基金` / `货币市场基金` 排除；`其它基�
   xlsx 不可用时退回同一官方站点的 JSON 分页接口
   `https://fund.szse.cn/api/report/ShowReport/data?CATALOGID=1945` / `1000_lf`；
 - **缓存**：快照随项目提交在 `backend/config/exchange_etf_metadata.json`，按交易所
-  分别记录 `fetched_at`；**30 天内直接读本地快照、不发请求**，超过一个月才在运行时
-  做一次**增量更新**——新快照覆盖同代码记录，保留新快照中没有的旧成员（已退市/
-  更名的历史 ETF）。某所抓取失败时保留该所旧缓存，另一所不受影响，并在
+  分别记录 `fetched_at`；**官方目录 30 天内直接读本地快照、不发请求**，超过一个月才
+  在运行时做一次**增量更新**——新快照覆盖同代码记录，保留新快照中没有的旧成员（已
+  退市/更名的历史 ETF）。某所抓取失败时保留该所旧缓存，另一所不受影响，并在
   gitignore 的 `backend/data/exchange_etf_metadata/state.json` 记录失败时间、
   进入 1 小时冷却（避免每次回测都卡在重试上，也不污染提交的快照）；
   两所都失败且无缓存时告警并退回名称规则。
+- **深交所兜底**：深交所官方接口对高频抓取会直接断连。此时用项目已有的新浪 ETF
+  名单确定深市代码，再逐只取东方财富基础信息（`FTYPE`/`FUNDTYPE`/`INDEXCODE`/
+  `INDEXNAME`），记录标 `source=eastmoney`。兜底同样按月缓存；官方恢复后的下次
+  月度刷新（或 `pool_official_refresh=true`）会优先重试并覆盖回 `source=official`。
+  兜底不静默，会在 stderr 明确提示。
 - **参数**：`pool_use_official_metadata`（默认 true）、`pool_official_refresh`、
   `pool_official_cache_dir`。
 

@@ -191,6 +191,9 @@ def _official_asset_class(
             return ASSET_EXCLUDED_OTHER
         if category == "商品基金":
             return ASSET_GOLD if _is_gold_asset(name) else ASSET_EXCLUDED_FUTURES
+        if category == "跨境股票基金":
+            # 东财 FTYPE=指数型-海外股票 的兜底分类。
+            return ASSET_EXCLUDED_CROSS_BORDER
         if category == "股票基金":
             # 官方只保证"股票基金"；QDII/港股通仍由名称补判。
             if _is_cross_border(name):

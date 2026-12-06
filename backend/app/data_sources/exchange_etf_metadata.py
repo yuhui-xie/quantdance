@@ -13,6 +13,9 @@
   xlsx 失败时退回同一官方站点的 JSON 分页接口（``fund.szse.cn`` 的
   ``ShowReport/data``），两条路径都只使用交易所自身数据。
   注意：深交所对高频抓取会直接断连，故必须走本地缓存、低频刷新。
+  若官方路径均不可用，再用"新浪 ETF 名单 + 东方财富基础信息"兜底，记录标
+  ``source="eastmoney"``；官方恢复后的下次月度刷新（或 force refresh）会优先
+  覆盖回官方口径。
 
 缓存：默认写到 ``backend/config/exchange_etf_metadata.json``（随项目提交），
 30 天内直接复用本地快照；超过才在运行时**增量更新**一次——用新快照覆盖同代码
@@ -86,7 +89,11 @@ _STATE_DIR = Path(__file__).resolve().parents[2] / "data" / "exchange_etf_metada
 
 @dataclass(frozen=True)
 class ExchangeEtfRecord:
-    """一条交易所官方 ETF 目录记录（已规范化，单位/格式统一）。"""
+    """一条 ETF 目录记录（已规范化，单位/格式统一）。
+
+    ``source`` 标明数据来源：``official``＝交易所官方目录；``eastmoney``＝官方
+    接口不可用时由东方财富基础信息兜底（深交所限流时使用）。
+    """
 
     symbol: str
     exchange: str  # "SSE" | "SZSE"
@@ -96,6 +103,7 @@ class ExchangeEtfRecord:
     tracking_index_name: str | None
     sub_class: str | None  # SSE subClass
     investment_category: str | None  # SZSE 投资类别（股票基金/债券基金/…）
+    source: str = "official"
 
 
 def _warn(message: str) -> None:
@@ -148,10 +156,15 @@ def _http_get(
     *,
     referer: str,
     expect: str = "json",
+    user_agent: str | None = None,
 ) -> requests.Response:
     """带重试的官方 GET；连续失败最后一次异常向上抛。"""
     last: Exception | None = None
-    headers = {"Referer": referer, "User-Agent": USER_AGENT, "Accept": "*/*"}
+    headers = {
+        "Referer": referer,
+        "User-Agent": user_agent or USER_AGENT,
+        "Accept": "*/*",
+    }
     for attempt in range(ATTEMPTS):
         try:
             resp = requests.get(url, params=dict(params), headers=headers, timeout=TIMEOUT)
@@ -208,6 +221,7 @@ def fetch_sse_etf_records() -> dict[str, ExchangeEtfRecord]:
             tracking_index_name=_text(item.get("INDEX_NAME")) or None,
             sub_class=_text(item.get("subClass")) or None,
             investment_category=None,
+            source="official",
         )
     if not out:
         raise RuntimeError("上交所 ETF 目录无有效记录")
@@ -332,9 +346,130 @@ def fetch_szse_etf_records() -> dict[str, ExchangeEtfRecord]:
             tracking_index_name=index_name,
             sub_class=None,
             investment_category=extra.get("category") if isinstance(extra.get("category"), str) else None,
+            source="official",
         )
     if not out:
         raise RuntimeError("深交所 ETF 目录无有效记录")
+    return out
+
+
+# ---------------------------------------------------------------------------
+# 深交所官方接口不可用时的元数据兜底（东方财富基础信息）
+#
+# 官方 fund.szse.cn / www.szse.cn 对高频抓取会直接断连；此时用项目已有的
+# 新浪 ETF 名单确定深市代码，再逐只取东财基础信息（FTYPE/INDEXCODE/INDEXNAME）。
+# 记录显式标 source="eastmoney"，官方恢复后月度刷新会优先覆盖回官方口径。
+# ---------------------------------------------------------------------------
+
+_EASTMONEY_BASIC_URL = "https://fundmobapi.eastmoney.com/FundMNewApi/FundMNNBasicInformation"
+_EASTMONEY_REFERER = "https://fund.eastmoney.com/"
+
+
+def _eastmoney_category(fund_type: Any, fund_type_code: Any = None) -> str:
+    """把东财 FTYPE/FUNDTYPE 映射到与深交所目录一致的粗分类。
+
+    FUNDTYPE 口径：001 股票 / 002 商品 / 003 固收 / 007 QDII。商品与债券的
+    FTYPE 常写成"指数型-其他""指数型-固收"，单靠文字会漏，故优先看代码。
+    """
+    code = _text(fund_type_code)
+    if code == "002":
+        return "商品基金"
+    if code == "003":
+        return "债券基金"
+    if code == "007":
+        return "跨境股票基金"
+    text = _text(fund_type)
+    if "海外" in text or "QDII" in text.upper():
+        return "跨境股票基金"
+    if "债券" in text or "固收" in text:
+        return "债券基金"
+    if "货币" in text:
+        return "货币市场基金"
+    if "商品" in text:
+        return "商品基金"
+    if "股票" in text:
+        return "股票基金"
+    return "其它基金"
+
+
+def _eastmoney_basic(code: str) -> dict[str, Any]:
+    params = {
+        "FCODE": code,
+        "deviceid": "1",
+        "plat": "Android",
+        "product": "EFund",
+        "version": "6.2.8",
+    }
+    # 注意：东财对完整 Chrome UA 会返回"网络繁忙"（ErrCode 61136403），
+    # 简洁的 "Mozilla/5.0" 才能正常返回数据。
+    last: Exception | None = None
+    for attempt in range(ATTEMPTS):
+        try:
+            resp = _http_get(
+                _EASTMONEY_BASIC_URL,
+                params,
+                referer=_EASTMONEY_REFERER,
+                user_agent="Mozilla/5.0",
+            )
+            payload = resp.json()
+            if payload.get("Datas"):
+                return payload["Datas"]
+            last = RuntimeError(
+                f"东财返回无数据: ErrCode={payload.get('ErrCode')} "
+                f"{payload.get('ErrMsg')}"
+            )
+        except Exception as exc:  # noqa: BLE001 - 重试
+            last = exc
+        if attempt + 1 < ATTEMPTS:
+            time.sleep(1.0 + attempt)
+    raise RuntimeError(f"{code} 东财基础信息抓取失败: {last}")
+
+
+def fetch_szse_etf_records_via_eastmoney() -> dict[str, ExchangeEtfRecord]:
+    """深交所官方接口不可用时，用新浪名单 + 东财基础信息兜底深市 ETF。
+
+    只取深市 ETF 代码段（``15xxxx``）；上市日留空，由选池回退首根 K 线。
+    """
+    from concurrent.futures import ThreadPoolExecutor, as_completed
+
+    from app.data_sources.market_data import fetch_etf_universe
+
+    rows, _note = fetch_etf_universe(10_000)
+    codes = sorted({r["symbol"] for r in rows if str(r["symbol"]).startswith("15")})
+    if not codes:
+        raise RuntimeError("新浪 ETF 名单中没有深市 ETF")
+
+    out: dict[str, ExchangeEtfRecord] = {}
+    with ThreadPoolExecutor(max_workers=8) as pool:
+        futures = {pool.submit(_eastmoney_basic, code): code for code in codes}
+        for future in as_completed(futures):
+            code = futures[future]
+            try:
+                data = future.result()
+            except Exception:  # noqa: BLE001 - 单只失败跳过
+                continue
+            name = _text(data.get("SHORTNAME"))
+            if not name:
+                continue
+            out[code] = ExchangeEtfRecord(
+                symbol=code,
+                exchange="SZSE",
+                name=name,
+                listing_date=None,
+                tracking_index_code=_text(data.get("INDEXCODE")) or None,
+                tracking_index_name=_text(data.get("INDEXNAME")) or None,
+                sub_class=None,
+                investment_category=_eastmoney_category(
+                    data.get("FTYPE"), data.get("FUNDTYPE") or data.get("BFUNDTYPE")
+                ),
+                source="eastmoney",
+            )
+    if len(out) < 100:
+        raise RuntimeError(f"东方财富深市 ETF 兜底记录过少: {len(out)}/{len(codes)}")
+    _warn(
+        f"深交所官方目录不可用，已用东方财富兜底 {len(out)}/{len(codes)} 只"
+        "（source=eastmoney）"
+    )
     return out
 
 
@@ -361,6 +496,7 @@ def _entry_is_fresh(entry: Mapping[str, Any]) -> bool:
         fetched = datetime.fromisoformat(str(entry.get("fetched_at")))
     except Exception:
         return False
+    # 官方与东财兜底都按一个月刷新；需要立刻切回官方口径时用 refresh=True。
     return datetime.now() - fetched < CACHE_TTL
 
 
@@ -444,10 +580,12 @@ def load_exchange_etf_metadata(
     merged: dict[str, ExchangeEtfRecord] = {}
     errors: list[str] = []
     dirty = False
-    for exchange, fetcher in (
-        ("SSE", fetch_sse_etf_records),
-        ("SZSE", fetch_szse_etf_records),
-    ):
+    fetchers_by_exchange = {
+        "SSE": (fetch_sse_etf_records,),
+        # 深交所官方接口限流时，用东财基础信息兜底（记录标 source=eastmoney）。
+        "SZSE": (fetch_szse_etf_records, fetch_szse_etf_records_via_eastmoney),
+    }
+    for exchange, fetchers in fetchers_by_exchange.items():
         entry = exchanges.get(exchange) or {}
         cached = _deserialize(entry.get("records"))
         if not refresh and _entry_is_fresh(entry):
@@ -459,10 +597,16 @@ def load_exchange_etf_metadata(
             # 刚失败过：本次跳过，避免每次回测都卡在超时/重试上。
             merged.update(cached)
             continue
-        try:
-            fetched = fetcher()
-        except Exception as exc:  # noqa: BLE001 - 单所失败不拖垮另一所
-            errors.append(f"{exchange}: {exc}")
+        fetched: dict[str, ExchangeEtfRecord] | None = None
+        last_exc: Exception | None = None
+        for fetcher in fetchers:
+            try:
+                fetched = fetcher()
+                break
+            except Exception as exc:  # noqa: BLE001 - 试下一个同源/兜底路径
+                last_exc = exc
+        if fetched is None:
+            errors.append(f"{exchange}: {last_exc}")
             merged.update(cached)
             failure_state[exchange] = datetime.now().isoformat(timespec="seconds")
             _write_state(failure_state)
@@ -481,8 +625,12 @@ def load_exchange_etf_metadata(
                 f"保留旧成员 {len(cached.keys() - fetched.keys())}"
             )
         merged.update(value)
+        record_source = (
+            next(iter(fetched.values())).source if fetched else "official"
+        )
         exchanges[exchange] = {
             "fetched_at": datetime.now().isoformat(timespec="seconds"),
+            "source": record_source,
             "records": _serialize(value),
         }
         dirty = True
