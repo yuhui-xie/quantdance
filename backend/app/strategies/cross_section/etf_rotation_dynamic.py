@@ -3,7 +3,7 @@
 与 ``etf_rotation`` 的固定 config 池 / 按 9 大类发现不同，本策略**不预设行业
 分类**：每个决策日从全市场 ETF 面板出发，按「流动性 → 资产分类 → 跟踪指数身份
 去重 → 收益相关性暴露组聚类」得到动态候选池（通常上百只），再在
-``eligible_scope`` 全池标准化后按综合分选 top-N 等权持有。
+``eligible_scope`` 中**当天可交易**的标的里标准化，按综合分选 top-N 等权持有。
 
 选池规则（详见 :mod:`app.strategies.cross_section.etf_dynamic_pool`）：
 
@@ -19,7 +19,8 @@
    做完整连接聚类，每组最多留 2 只（按近 120 日成交均额）。
 5. **打分与过滤**：综合分 = ``Z(M40) − 0.1×Z(M20) −
    0.1×Z(LOG(5 日均额/10 日均额))``，其中 M40/M20 为 40/20 日归一化收盘价回归
-   斜率×R²；z 的均值/标准差取自 ``eligible_scope`` 全池。买入前还要求 40 日原始
+   斜率×R²；z 的均值/标准差取自 ``eligible_scope`` 中当天可交易、因子可算的标的。
+   买入前还要求 40 日原始
    斜率>0、20 日年化波动≤40%、近 10 日涨幅≤10%，且综合分>0；
 6. **RSRS 门控**：选出的 top-N 逐票要求 ``RSRS(18,120) > -0.5``，否则不买入、
    不顺位递补（top_n=1 时即空仓）。
@@ -154,7 +155,7 @@ class EtfDynamicRotationParams(DecisionFrequencyParams):
         True,
         description=(
             "对选出的 top_n 逐票计算 RSRS(18,120)，rsrs>-0.5 才允许持有；"
-            "不达标者本轮不买入、不顺位递补，仓位留现金。数据不足按不通过处理。"
+            "不达标者本轮不买入、不顺位递补，仓位留现金。RSRS 数据不足时按放行处理。"
         ),
     )
     rsrs_regression_days: int = Field(
@@ -419,15 +420,26 @@ def _pool_factor_stats(
 ) -> tuple[dict[str, tuple[float, float]], int, dict[str, dict[str, Any]]]:
     """在 ``eligible_scope`` 全池上计算三个因子的均值/标准差（ddof=0）。
 
-    标准化域是**合格范围**（非最终代表池）：代表池的成员较少且经过相关性去重，
-    用它做 z 会让分数随聚类结果漂移；全池标准化更稳定，也便于用同一组均值/标准差
-    给旧仓算公平分。返回同时保留每个成员的原始因子，避免候选阶段重复计算。
+    标准化域是**合格范围中当天可交易的部分**（非最终代表池）：先剔除停牌/
+    涨跌停、因子不可算的标的，再算 z；这样不可交易的标的不会稀释均值/标准差。
+    代表池成员再从中取分，旧仓公平分也复用同一组均值/标准差。返回同时保留每个
+    成员的原始因子，避免候选阶段重复计算。
     """
     values: dict[str, list[float]] = {"m40": [], "m20": [], "amount_log": []}
     raw_by_symbol: dict[str, dict[str, Any]] = {}
     for symbol in selection.eligible_scope:
         payload = ctx.panel.get(symbol)
         value_df = payload.get("value") if payload else None
+        if value_df is None or value_df.empty:
+            continue
+        if asof_tradeable_row(
+            value_df,
+            asof,
+            exclude_suspended=params.exclude_suspended,
+            exclude_limit=params.exclude_limit,
+            limit_pct_threshold=params.limit_pct_threshold,
+        ) is None:
+            continue
         raw = _raw_factors(value_df, asof, params)
         if raw is None:
             continue
@@ -509,8 +521,8 @@ def _rsrs_gate(
 ) -> list[str]:
     """对选出的持仓逐票做 RSRS 门控；不达标者不买入、不顺位递补。
 
-    与 etf_rotation 的 ``rsrs_gate`` 不同，这里**数据不足也按不通过处理**：
-    用户口径是 ``RSRS(18,120) > -0.5`` 才持有，否则空仓。
+    ``RSRS(18,120) > -0.5`` 才持有；**数据不足（None）按放行处理**，不因 K 线
+    不够把新上市 ETF 挡在池外（与 etf_rotation 的 ``rsrs_gate`` 约定一致）。
     """
     allowed: list[str] = []
     for symbol in selected:
@@ -524,7 +536,8 @@ def _rsrs_gate(
                 regression_days=params.rsrs_regression_days,
                 zscore_days=params.rsrs_zscore_days,
             )
-        passed = result is not None and float(result.value) > params.rsrs_threshold
+        # 数据不足（None）放行；只有算得出来且不达标才否决。
+        passed = result is None or float(result.value) > params.rsrs_threshold
         cand = by_symbol.get(symbol)
         if cand is not None:
             cand["rsrs"] = result.value if result is not None else None
@@ -551,7 +564,8 @@ def select_etf_dynamic_rotation(
         ctx.cache[HOLDINGS_CACHE_KEY] = []
         return [], []
 
-    # 标准化域 = eligible_scope 全池；均值/标准差保留在 cache，供旧仓公平分复用。
+    # 标准化域 = eligible_scope 中当天可交易、因子可算的标的；均值/标准差保留在
+    # cache，供旧仓公平分复用。
     stats, stat_count, raw_by_symbol = _pool_factor_stats(
         selection, ctx, asof, params
     )
@@ -560,6 +574,21 @@ def select_etf_dynamic_rotation(
         "count": stat_count,
         "stats": stats,
     }
+
+    # 旧仓公平分：不施加任何买入过滤（用户口径：不过滤公平分），只要因子可算，
+    # 就用同一组全池均值/标准差算分。放在候选为空早退之前，保证公平分始终可查。
+    held = list(ctx.cache.get(HOLDINGS_CACHE_KEY) or [])
+    fair_scores: dict[str, float] = {}
+    for symbol in held:
+        raw = raw_by_symbol.get(symbol)
+        if raw is None:
+            payload = ctx.panel.get(symbol)
+            value_df = payload.get("value") if payload else None
+            raw = _raw_factors(value_df, asof, params)
+        if raw is None:
+            continue
+        fair_scores[symbol] = _composite_score(raw, stats, params)[0]
+    ctx.cache[FAIR_SCORE_CACHE_KEY] = dict(fair_scores)
 
     candidates: list[dict[str, Any]] = []
     for symbol in pool:
@@ -609,22 +638,6 @@ def select_etf_dynamic_rotation(
     candidates.sort(key=lambda item: (-item["score"], item["symbol"]))
     for idx, cand in enumerate(candidates):
         cand["rank"] = idx + 1
-
-    # 旧仓公平分：用同一组全池均值/标准差，对已持有但不在候选集内的标的算分。
-    held = list(ctx.cache.get(HOLDINGS_CACHE_KEY) or [])
-    fair_scores: dict[str, float] = {}
-    for symbol in held:
-        raw = raw_by_symbol.get(symbol)
-        if raw is None:
-            payload = ctx.panel.get(symbol)
-            value_df = payload.get("value") if payload else None
-            raw = _raw_factors(value_df, asof, params)
-        if raw is None:
-            continue
-        if _absolute_filter_failure(params, raw["closes"], raw["n_bars"]):
-            continue
-        fair_scores[symbol] = _composite_score(raw, stats, params)[0]
-    ctx.cache[FAIR_SCORE_CACHE_KEY] = dict(fair_scores)
 
     selected = _apply_rotation(
         ctx,
@@ -679,10 +692,11 @@ STRATEGY = CrossSectionStrategySpec(
         "排除跨境/固收/期货商品/REITs，保留境内权益与黄金；按跟踪指数身份去重"
         "（官方指数代码优先，其次清洗名称；增强型按代码单独处理、不互相合并）；再用近 120"
         "日日收益的完整连接聚类（相关 ≥0.9、共同观测 ≥60）形成暴露组，每组最多 2 只、"
-        "按近 120 日成交均额取代表。eligible_scope 全池标准化后按 "
+        "按近 120 日成交均额取代表。先筛出 eligible_scope 中当天可交易且因子可算的标的"
+        "做标准化，再按 "
         "Z(M40)−0.1Z(M20)−0.1Z(LOG 5/10 日成交均额比) 选 top-N；叠加 40 日原始斜率>0、"
         "20 日年化波动≤40%、近 10 日涨幅≤10%、综合分>0，选出后再过 RSRS(18,120)>-0.5 "
-        "门控，不达标空仓。"
+        "门控，不达标空仓（数据不足放行）。"
     ),
     params_model=EtfDynamicRotationParams,
     select=select_etf_dynamic_rotation,
