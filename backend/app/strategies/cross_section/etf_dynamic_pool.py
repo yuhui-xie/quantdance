@@ -89,7 +89,9 @@ SSE_SUBCLASS_ASSETS: dict[str, str] = {
 # SZSE 投资类别。股票基金只保证"权益"，跨境仍由名称补充判断；
 # 商品基金里黄金放行、其余按期货商品排除。
 SZSE_FIXED_INCOME_CATEGORIES = frozenset({"债券基金", "货币市场基金"})
-SZSE_OTHER_EXCLUDED_CATEGORIES = frozenset({"其它基金", "混合基金", "ABS"})
+SZSE_OTHER_EXCLUDED_CATEGORIES = frozenset(
+    {"其它基金", "其他基金", "混合基金", "ABS"}
+)
 
 # 跨境 / 境外：名称里出现这些词即视为非境内权益。注意不收录裸"跨境"之外的
 # 泛化词，避免误伤"跨境支付"这类境内主题（见 _DOMESTIC_EXCEPTIONS）。
@@ -119,7 +121,7 @@ _FIXED_INCOME_TOKENS: tuple[str, ...] = (
     "同业存单", "理财", "逆回购", "日盈", "保证金", "利率债", "央票",
     "基准做市", "现金管理",
     # 场内货基常见短名（511670 华泰天天金、511880 银华日利、511990 华宝添益…）
-    "快线", "块钱", "天利", "天天金", "天添金", "日日金", "日日鑫", "日利",
+    "快线", "快钱", "天利", "天天金", "天添金", "日日金", "日日鑫", "日利",
     "添益", "添利", "财富宝", "活期宝", "现金宝", "收益宝", "现金增利",
 )
 
@@ -184,6 +186,31 @@ def _is_gold_asset(name: str | None) -> bool:
     )
 
 
+# 黄金指数的常见代码/名称片段：深交所 1000_LF 会把黄金 ETF 归入"其它基金"，
+# 必须用跟踪指数把黄金捞回来（AU9999 / SHAU / 上海金 / 黄金9999）。
+_GOLD_INDEX_CODES = frozenset({"AU9999", "SHAU"})
+
+
+def _has_gold_signal(name: str | None, official: ExchangeEtfRecord | None) -> bool:
+    """ETF 名称或跟踪指数是否指向黄金资产。"""
+    if _is_gold_asset(name):
+        return True
+    if official is None:
+        return False
+    if (official.tracking_index_code or "").upper() in _GOLD_INDEX_CODES:
+        return True
+    index_name = _norm_text(official.tracking_index_name)
+    return any(token in index_name for token in ("黄金", "上海金", "金9999"))
+
+
+def _has_futures_signal(official: ExchangeEtfRecord | None) -> bool:
+    """跟踪指数名称是否指向商品期货（用于官方目录的"其它基金"细分）。"""
+    if official is None:
+        return False
+    index_name = _norm_text(official.tracking_index_name)
+    return any(token.upper() in index_name for token in _FUTURES_TOKENS)
+
+
 def _official_asset_class(
     name: str | None,
     official: ExchangeEtfRecord | None,
@@ -198,10 +225,20 @@ def _official_asset_class(
         if category in SZSE_FIXED_INCOME_CATEGORIES:
             return ASSET_EXCLUDED_FIXED_INCOME
         if category in SZSE_OTHER_EXCLUDED_CATEGORIES:
-            # 深交所目录里可能混入 ABS/混合/其它；这些不属于目标权益资产。
+            # 深交所 1000_LF 会把黄金 ETF 归入"其它基金"（6 只）。先用跟踪
+            # 指数（AU9999/SHAU/黄金名）把黄金捞回来，其次识别商品期货；
+            # 其余 ABS/混合/无法识别者才按其它排除。
+            if _has_gold_signal(name, official):
+                return ASSET_GOLD
+            if _has_futures_signal(official):
+                return ASSET_EXCLUDED_FUTURES
             return ASSET_EXCLUDED_OTHER
         if category == "商品基金":
-            return ASSET_GOLD if _is_gold_asset(name) else ASSET_EXCLUDED_FUTURES
+            return (
+                ASSET_GOLD
+                if _has_gold_signal(name, official)
+                else ASSET_EXCLUDED_FUTURES
+            )
         if category == "跨境股票基金":
             # 东财 FTYPE=指数型-海外股票 的兜底分类。
             return ASSET_EXCLUDED_CROSS_BORDER
