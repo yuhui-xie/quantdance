@@ -259,36 +259,6 @@ score = Z(M40) − 0.1 × Z(M20) − 0.1 × Z(LOG(5日均额/10日均额))
 `role=keep_old`、`replaced=<新目标>`、`corr_new`、`overlap_days`、`ma40`。
 旧仓不受 RSRS 门控约束（该规则的条件独立于 RSRS）。
 
-### 2.5 决策调度：月初调仓 + 完整 ISO 周末检查
-
-- **调仓日**：每自然月第一个交易日（`decision_anchor="start"`），执行完整选池/
-  打分/轮动；
-- **检查日**：每个**完整 ISO 周**的最后一个交易日（`decision_frequency=weekly`
-  同一口径）。检查日为 check-only：持仓时**不动作、不换仓**；只有**空仓**时才
-  尝试周度补入场。
-
-### 2.6 空仓周度补入场（月内另寻机会）
-
-月初选股为空（空仓）后，允许在月内的完整 ISO 周末检查日补入场。条件全部满足才买：
-
-1. **同一指数、连续两周居首**：当前完整 ISO 周与上一个完整 ISO 周，按综合分排名
-   的**第一名属于同一跟踪指数**（同指数下可以是不同 ETF）；排名域为通过 3 道
-   绝对过滤后的代表池候选；
-2. `RSRS(18,120) > -0.5`（数据不足放行）；
-3. `M40 > 0`；
-4. `er20 ≥ 0.35`：近 20 日对数收盘价的 Kaufman 效率系数
-   `|净位移| / Σ|日位移|`。
-
-命中后以当日为目标持仓买入（信号日收盘生成，引擎按配置的成交时点执行），
-诊断行标 `role=weekly_entry`、`prev_symbol`、`er20`。
-
-### 2.7 入场冻结邻居（持有期防重复）
-
-任一标的**新入场**时，计算它与 `eligible_scope` 内其它标的的近 120 日收益相关性，
-把相关 `≥ 0.8` 且重叠 `≥ 60` 日的标的冻结为该持仓的"邻居"。**持有期内不再买入
-这些邻居**（调仓候选会剔除它们），避免在高度冗余的 ETF 之间来回换手；若剔除后
-没有其它可买标的，则保持旧仓而不是清仓。换入新标的后，邻居集合随新入场重新冻结。
-
 ## 3. 可选登记表（历史档案）
 
 默认读取 `backend/config/etf_asset_registry.json`；文件不存在时仅用名称规则。
@@ -343,10 +313,6 @@ score = Z(M40) − 0.1 × Z(M20) − 0.1 × Z(LOG(5日均额/10日均额))
 | `keep_old_corr_threshold` | 0.9 | 新旧收益相关性阈值 |
 | `keep_old_score_gap` | 0.5 | 旧仓公平分允许落后第一名的分差 |
 | `keep_old_ma_days` | 40 | 旧仓收盘价比较的均线窗口 |
-| `weekly_entry_enabled` | true | 启用月初调仓 + 完整 ISO 周末检查与空仓补入场 |
-| `weekly_entry_er_days` / `weekly_entry_er_min` | 20 / 0.35 | 补入场效率系数窗口与下限 |
-| `frozen_neighbor_corr_window` / `frozen_neighbor_min_overlap` | 120 / 60 | 入场冻结邻居的相关窗口与最少重叠 |
-| `frozen_neighbor_corr_threshold` | 0.8 | 入场冻结邻居的相关性阈值 |
 | `pool_min_listing_days` | 182 | 上市时长门槛（自然日） |
 | `pool_amount_window_days` | 120 | 流动性窗口（交易日） |
 | `pool_min_positive_days` | 60 | 窗口内最少正成交额日数 |

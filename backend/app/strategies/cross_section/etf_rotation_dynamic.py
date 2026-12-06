@@ -19,25 +19,19 @@
    做完整连接聚类，每组最多留 2 只（按近 120 日成交均额）。
 5. **打分与过滤**：综合分 = ``Z(M40) − 0.1×Z(M20) −
    0.1×Z(LOG(5 日均额/10 日均额))``，其中 M40/M20 为 40/20 日归一化收盘价回归
-   斜率×R²；z 的均值/标准差取自 ``eligible_scope`` 中当天可交易、因子可算、且通过
-   3 道绝对过滤（40 日原始斜率>0、20 日年化波动≤40%、近 10 日涨幅≤10%）的标的。
-   买入时同样要求这 3 道过滤通过，且综合分>0；
+   斜率×R²；z 的均值/标准差取自 ``eligible_scope`` 中当天可交易、因子可算的标的。
+   买入前还要求 40 日原始
+   斜率>0、20 日年化波动≤40%、近 10 日涨幅≤10%，且综合分>0；
 6. **RSRS 门控**：选出的 top-N 逐票要求 ``RSRS(18,120) > -0.5``，否则不买入、
    不顺位递补（top_n=1 时即空仓）；数据不足（None）放行；
 7. **月初保持旧仓**：新目标非现金且与旧仓不同指数时，若旧仓 M40/M20>0、
    收盘≥MA40、未过滤公平分≥第一名-0.5、新旧 120 日收益相关≥0.9（重叠≥60 日），
    则保持旧仓，不轮动到新目标。
-8. **月初调仓 + 完整 ISO 周末检查**：决策日 = 月初调仓日 ∪ 每个完整 ISO 周的
-   最后一个交易日；周末为 check-only 日，持仓时**不动作**，只有空仓时才尝试补入场。
-9. **空仓周度补入场**：空仓时，若某标的的跟踪指数在**最近两个完整 ISO 周**均综合分
-   居首，且 RSRS(18,120)>-0.5、M40>0、er20≥0.35，则在周末检查日入场；入场时
-   **冻结**与其 120 日收益相关≥0.8（重叠≥60 日）的邻居，持有期内不再买入这些邻居。
 
 选池接口返回 ``(eligible_scope, representative_pool)``：前者是尚未身份去重/聚类的
 合格范围，后者是最终代表池；前者同时作为标准化全域。每个自然月第一次调用时以
 **月初第一个交易日**为 asof 计算一次，写入 ``ctx.cache`` 后整月锁定，月度检查日
-与周度检查日复用同一份池；进入下月才重算（按月分别缓存，跨月比较不互相覆盖）。
-全池均值/标准差保留在 ``ctx.cache``，用于给旧仓
+复用同一份池；进入下月才重算。全池均值/标准差保留在 ``ctx.cache``，用于给旧仓
 （不在本月候选集内）计算公平分，供 ``rotate_threshold<1`` 的惰性轮动比较。
 
 数据窗口一律只读 ``date <= asof``，无前视。``default_universe="etf_market"``
@@ -51,7 +45,6 @@ from __future__ import annotations
 
 import bisect
 import sys
-from datetime import date
 from typing import Any, Literal
 
 import numpy as np
@@ -68,7 +61,6 @@ from app.strategies.cross_section.common import (
 )
 from app.strategies.cross_section.decision import (
     DecisionFrequencyParams,
-    decision_dates_by_frequency,
     periodic_decision_dates,
 )
 from app.strategies.cross_section.etf_dynamic_pool import (
@@ -98,12 +90,6 @@ OFFICIAL_METADATA_CACHE_KEY = "etf_rotation_dynamic_official_metadata"
 POOL_STATS_CACHE_KEY = "etf_rotation_dynamic_pool_stats"
 # ctx.cache 中保存旧仓（不在候选集内）用全池均值/标准差算出的公平分。
 FAIR_SCORE_CACHE_KEY = "etf_rotation_dynamic_fair_scores"
-# ctx.cache 中保存「调仓日 / 周检查日」的归属表，供 select 路由 check-only 日。
-SCHEDULE_CACHE_KEY = "etf_rotation_dynamic_schedule"
-# ctx.cache 中缓存每个完整 ISO 周末的综合分第一名（两连冠判断用）。
-WEEKLY_TOP_CACHE_KEY = "etf_rotation_dynamic_weekly_tops"
-# ctx.cache 中保存每个持仓入场时冻结的高相关邻居（持有期不再买入）。
-FROZEN_NEIGHBORS_CACHE_KEY = "etf_rotation_dynamic_frozen_neighbors"
 
 
 class EtfDynamicRotationParams(DecisionFrequencyParams):
@@ -213,31 +199,6 @@ class EtfDynamicRotationParams(DecisionFrequencyParams):
     )
     keep_old_ma_days: int = Field(
         40, ge=2, le=504, description="旧仓收盘价比较的均线窗口（MA40）"
-    )
-
-    # ---- 月初空仓后的周度补入场 ----
-    weekly_entry_enabled: bool = Field(
-        True,
-        description=(
-            "决策日为「月初调仓 + 完整 ISO 周末检查」；空仓时在周末检查日，若同一"
-            "跟踪指数在此前两个完整 ISO 周均综合分居首，且 RSRS>-0.5、M40>0、"
-            "er20>=weekly_entry_er_min，则入场。持仓时检查日不动作。"
-        ),
-    )
-    weekly_entry_er_days: int = Field(
-        20, ge=2, le=250, description="周度补入场所用的效率系数窗口（默认 er20）"
-    )
-    weekly_entry_er_min: float = Field(
-        0.35, ge=0.0, le=1.0, description="周度补入场要求的最小效率系数（默认 0.35）"
-    )
-    frozen_neighbor_corr_window: int = Field(
-        120, ge=20, le=504, description="入场冻结邻居的收益相关性回看交易日数"
-    )
-    frozen_neighbor_min_overlap: int = Field(
-        60, ge=2, le=504, description="入场冻结邻居所需的最少重叠观测日数"
-    )
-    frozen_neighbor_corr_threshold: float = Field(
-        0.8, ge=0.0, le=1.0, description="入场冻结邻居的收益相关性阈值（默认 0.8）"
     )
 
     # ---- 动态池 ----
@@ -380,11 +341,12 @@ def monthly_pool_selection(
     """
     month = str(asof)[:7]
     cached = ctx.cache.get(MONTHLY_POOL_CACHE_KEY)
-    months: dict[str, EtfPoolSelection] = {}
-    if isinstance(cached, dict) and isinstance(cached.get("months"), dict):
-        months = cached["months"]
-    if month in months:
-        return months[month]
+    if (
+        isinstance(cached, dict)
+        and cached.get("month") == month
+        and isinstance(cached.get("selection"), EtfPoolSelection)
+    ):
+        return cached["selection"]
 
     pool_asof = _month_first_trading_day(ctx, asof)
     selection = discover_dynamic_etf_pool(
@@ -402,11 +364,9 @@ def monthly_pool_selection(
         enhanced_separate=params.pool_enhanced_separate,
         index=_pool_index(ctx, params),
     )
-    months[month] = selection
     ctx.cache[MONTHLY_POOL_CACHE_KEY] = {
         "month": month,
         "asof": pool_asof,
-        "months": months,
         "selection": selection,
     }
     return selection
@@ -493,8 +453,8 @@ def _pool_factor_stats(
 ) -> tuple[dict[str, tuple[float, float]], int, dict[str, dict[str, Any]]]:
     """在 ``eligible_scope`` 全池上计算三个因子的均值/标准差（ddof=0）。
 
-    标准化域是**合格范围中当天可交易的部分**（非最终代表池）：先剔除停牌/
-    涨跌停、因子不可算、且**未通过 3 道绝对过滤**（原始斜率>0、年化波动≤上限、
+    标准化域是**合格范围中当天可交易、且通过 3 道绝对过滤的部分**（非最终代表池）：
+    先剔除停牌/涨跌停、因子不可算、且未通过 3 道绝对过滤（原始斜率>0、年化波动≤上限、
     近期涨幅≤上限）的标的，再算 z；这样不可交易或明显不合格的标的不会稀释均值/
     标准差。代表池成员再从中取分，旧仓公平分也复用同一组均值/标准差。返回同时
     保留每个成员的原始因子，避免候选阶段重复计算。
@@ -745,52 +705,48 @@ def _keep_old_candidate(
     }
 
 
-def _efficiency_ratio(closes: np.ndarray, days: int) -> float | None:
-    """Kaufman 效率系数：|净位移| / 总位移（对数收盘价，近 ``days`` 日）。"""
-    closes = np.asarray(closes, dtype=float)
-    if closes.size < days + 1:
-        return None
-    window = closes[-(days + 1):]
-    if not np.all(np.isfinite(window)) or np.any(window <= 0):
-        return None
-    log_p = np.log(window)
-    direction = float(abs(log_p[-1] - log_p[0]))
-    volatility = float(np.abs(np.diff(log_p)).sum())
-    return direction / volatility if volatility > 0 else 0.0
-
-
-def _prev_iso_week_end(asof: str, ctx: CrossSectionContext) -> str | None:
-    """``asof`` 所在 ISO 周之前、最近一个完整 ISO 周的最后交易日。"""
-    calendar = _trading_calendar(ctx)
-    key = str(asof)[:10]
-    idx = bisect.bisect_right(calendar, key) - 1
-    if idx < 0:
-        return None
-    current = date.fromisoformat(calendar[idx]).isocalendar()[:2]
-    j = idx - 1
-    while j >= 0:
-        if date.fromisoformat(calendar[j]).isocalendar()[:2] != current:
-            return calendar[j]
-        j -= 1
-    return None
-
-
-def _rank_candidates(
+def select_etf_dynamic_rotation(
     asof: str,
     ctx: CrossSectionContext,
     params: EtfDynamicRotationParams,
-    selection: EtfPoolSelection,
-    stats: dict[str, tuple[float, float]],
-    raw_by_symbol: dict[str, dict[str, Any]],
-    *,
-    exclude: set[str] | None = None,
-) -> list[dict[str, Any]]:
-    """代表池内按综合分排序的候选（已含可交易与绝对过滤）。"""
-    exclude = exclude or set()
-    candidates: list[dict[str, Any]] = []
-    for symbol in selection.representative_pool:
-        if symbol in exclude:
+) -> tuple[list[str], list[dict[str, Any]]]:
+    """决策日：取本月锁定的动态池，全池标准化后选第一名并做 RSRS 门控。"""
+    selection = monthly_pool_selection(asof, ctx, params)
+    pool = selection.representative_pool
+    # 空池也登记：这正是调参时最需要看到的"该日为何无标的可买"。
+    record_decision_pool(ctx, asof, pool, source="dynamic_pool")
+    if not pool:
+        ctx.cache[HOLDINGS_CACHE_KEY] = []
+        return [], []
+
+    # 标准化域 = eligible_scope 中当天可交易、因子可算的标的；均值/标准差保留在
+    # cache，供旧仓公平分复用。
+    stats, stat_count, raw_by_symbol = _pool_factor_stats(
+        selection, ctx, asof, params
+    )
+    ctx.cache[POOL_STATS_CACHE_KEY] = {
+        "asof": str(asof)[:10],
+        "count": stat_count,
+        "stats": stats,
+    }
+
+    # 旧仓公平分：不施加任何买入过滤（用户口径：不过滤公平分），只要因子可算，
+    # 就用同一组全池均值/标准差算分。放在候选为空早退之前，保证公平分始终可查。
+    held = list(ctx.cache.get(HOLDINGS_CACHE_KEY) or [])
+    fair_scores: dict[str, float] = {}
+    for symbol in held:
+        raw = raw_by_symbol.get(symbol)
+        if raw is None:
+            payload = ctx.panel.get(symbol)
+            value_df = payload.get("value") if payload else None
+            raw = _raw_factors(value_df, asof, params)
+        if raw is None:
             continue
+        fair_scores[symbol] = _composite_score(raw, stats, params)[0]
+    ctx.cache[FAIR_SCORE_CACHE_KEY] = dict(fair_scores)
+
+    candidates: list[dict[str, Any]] = []
+    for symbol in pool:
         payload = ctx.panel.get(symbol)
         value_df = payload.get("value") if payload else None
         if value_df is None or value_df.empty:
@@ -829,223 +785,14 @@ def _rank_candidates(
                 "z_amount_log": z_amt,
             }
         )
+
+    if not candidates:
+        ctx.cache[HOLDINGS_CACHE_KEY] = []
+        return [], []
+
     candidates.sort(key=lambda item: (-item["score"], item["symbol"]))
     for idx, cand in enumerate(candidates):
         cand["rank"] = idx + 1
-    return candidates
-
-
-def _weekly_top_candidate(
-    asof: str,
-    ctx: CrossSectionContext,
-    params: EtfDynamicRotationParams,
-) -> dict[str, Any] | None:
-    """某个完整 ISO 周末的综合分第一名（按周末日期缓存，避免重复计算）。"""
-    cache = ctx.cache.get(WEEKLY_TOP_CACHE_KEY)
-    if not isinstance(cache, dict):
-        cache = {}
-        ctx.cache[WEEKLY_TOP_CACHE_KEY] = cache
-    key = str(asof)[:10]
-    if key in cache:
-        return cache[key]
-
-    selection = monthly_pool_selection(key, ctx, params)
-    if not selection.representative_pool:
-        cache[key] = None
-        return None
-    stats, _, raw_by = _pool_factor_stats(selection, ctx, key, params)
-    candidates = _rank_candidates(key, ctx, params, selection, stats, raw_by)
-    if not candidates:
-        cache[key] = None
-        return None
-    top = candidates[0]
-    index = _pool_index(ctx, params)
-    info = {
-        "symbol": top["symbol"],
-        "identity": index.identities.get(top["symbol"]),
-        "score": top["score"],
-    }
-    cache[key] = info
-    return info
-
-
-def _freeze_neighbors(
-    symbol: str,
-    asof: str,
-    ctx: CrossSectionContext,
-    params: EtfDynamicRotationParams,
-    selection: EtfPoolSelection,
-) -> list[str]:
-    """入场时冻结与持仓高相关的邻居；持有期内不再买入这些邻居。"""
-    frozen_map = ctx.cache.get(FROZEN_NEIGHBORS_CACHE_KEY)
-    if not isinstance(frozen_map, dict):
-        frozen_map = {}
-        ctx.cache[FROZEN_NEIGHBORS_CACHE_KEY] = frozen_map
-    if symbol in frozen_map:
-        return frozen_map[symbol]
-
-    payload = ctx.panel.get(symbol)
-    chosen_value = payload.get("value") if payload else None
-    neighbors: list[str] = []
-    if chosen_value is not None and not getattr(chosen_value, "empty", True):
-        for other in selection.eligible_scope:
-            if other == symbol:
-                continue
-            other_payload = ctx.panel.get(other)
-            other_value = other_payload.get("value") if other_payload else None
-            corr, _ = _return_correlation(
-                chosen_value,
-                other_value,
-                asof,
-                params.frozen_neighbor_corr_window,
-                params.frozen_neighbor_min_overlap,
-            )
-            if corr is not None and corr >= params.frozen_neighbor_corr_threshold:
-                neighbors.append(other)
-    frozen_map[symbol] = sorted(neighbors)
-    return frozen_map[symbol]
-
-
-def _frozen_neighbors_for(ctx: CrossSectionContext, held: list[str]) -> set[str]:
-    frozen_map = ctx.cache.get(FROZEN_NEIGHBORS_CACHE_KEY)
-    if not isinstance(frozen_map, dict):
-        return set()
-    out: set[str] = set()
-    for symbol in held:
-        out.update(frozen_map.get(symbol, ()))
-    return out - set(held)
-
-
-def _weekly_check_selection(
-    asof: str,
-    ctx: CrossSectionContext,
-    params: EtfDynamicRotationParams,
-) -> tuple[list[str], list[dict[str, Any]]]:
-    """完整 ISO 周末检查日：持仓不动作；空仓时才尝试「两连冠」补入场。"""
-    held = list(ctx.cache.get(HOLDINGS_CACHE_KEY) or [])
-    if held:
-        return held, []
-    if not params.weekly_entry_enabled:
-        return [], []
-
-    selection = monthly_pool_selection(asof, ctx, params)
-    record_decision_pool(
-        ctx, asof, selection.representative_pool, source="weekly_check"
-    )
-    if not selection.representative_pool:
-        return [], []
-    stats, _, raw_by = _pool_factor_stats(selection, ctx, asof, params)
-    candidates = _rank_candidates(asof, ctx, params, selection, stats, raw_by)
-    if not candidates:
-        return [], []
-    top_now = candidates[0]
-
-    prev_day = _prev_iso_week_end(asof, ctx)
-    if prev_day is None:
-        return [], []
-    top_prev = _weekly_top_candidate(prev_day, ctx, params)
-    if top_prev is None:
-        return [], []
-
-    index = _pool_index(ctx, params)
-    ident_now = index.identities.get(top_now["symbol"])
-    if ident_now is None or ident_now != top_prev.get("identity"):
-        return [], []
-
-    raw = raw_by.get(top_now["symbol"])
-    if raw is None or raw["m40"] <= 0:
-        return [], []
-    er = _efficiency_ratio(raw["closes"], params.weekly_entry_er_days)
-    if er is None or er < params.weekly_entry_er_min:
-        return [], []
-
-    if params.rsrs_gate:
-        by_symbol = {top_now["symbol"]: top_now}
-        if not _rsrs_gate([top_now["symbol"]], ctx, asof, params, by_symbol):
-            return [], []
-
-    _freeze_neighbors(top_now["symbol"], asof, ctx, params, selection)
-    ctx.cache[HOLDINGS_CACHE_KEY] = [top_now["symbol"]]
-    top_now.update(
-        {
-            "role": "weekly_entry",
-            "prev_symbol": top_prev["symbol"],
-            "er20": er,
-        }
-    )
-    return [top_now["symbol"]], [top_now]
-
-
-def select_etf_dynamic_rotation(
-    asof: str,
-    ctx: CrossSectionContext,
-    params: EtfDynamicRotationParams,
-) -> tuple[list[str], list[dict[str, Any]]]:
-    """决策日：取本月锁定的动态池，全池标准化后选第一名并做 RSRS 门控。"""
-    # 完整 ISO 周末 = check-only 日：持仓不动作，空仓时才尝试周度补入场。
-    schedule = ctx.cache.get(SCHEDULE_CACHE_KEY)
-    if params.weekly_entry_enabled and isinstance(schedule, dict):
-        asof_key = str(asof)[:10]
-        pending = schedule.get("checks") or set()
-        if asof_key in pending and asof_key not in (schedule.get("rebalance") or set()):
-            # 消费掉：同一日期只路由一次（报告末尾的"当前推荐"会再调一次 select）。
-            pending.discard(asof_key)
-            schedule["checks"] = pending
-            return _weekly_check_selection(asof_key, ctx, params)
-
-    selection = monthly_pool_selection(asof, ctx, params)
-    pool = selection.representative_pool
-    # 空池也登记：这正是调参时最需要看到的"该日为何无标的可买"。
-    record_decision_pool(ctx, asof, pool, source="dynamic_pool")
-    if not pool:
-        ctx.cache[HOLDINGS_CACHE_KEY] = []
-        return [], []
-
-    # 标准化域 = eligible_scope 中当天可交易、因子可算的标的；均值/标准差保留在
-    # cache，供旧仓公平分复用。
-    stats, stat_count, raw_by_symbol = _pool_factor_stats(
-        selection, ctx, asof, params
-    )
-    ctx.cache[POOL_STATS_CACHE_KEY] = {
-        "asof": str(asof)[:10],
-        "count": stat_count,
-        "stats": stats,
-    }
-
-    # 旧仓公平分：不施加任何买入过滤（用户口径：不过滤公平分），只要因子可算，
-    # 就用同一组全池均值/标准差算分。放在候选为空早退之前，保证公平分始终可查。
-    held = list(ctx.cache.get(HOLDINGS_CACHE_KEY) or [])
-    fair_scores: dict[str, float] = {}
-    for symbol in held:
-        raw = raw_by_symbol.get(symbol)
-        if raw is None:
-            payload = ctx.panel.get(symbol)
-            value_df = payload.get("value") if payload else None
-            raw = _raw_factors(value_df, asof, params)
-        if raw is None:
-            continue
-        fair_scores[symbol] = _composite_score(raw, stats, params)[0]
-    ctx.cache[FAIR_SCORE_CACHE_KEY] = dict(fair_scores)
-
-    # 持有期内不买入入场时冻结的高相关邻居，避免在冗余 ETF 之间来回换手。
-    frozen = _frozen_neighbors_for(ctx, held)
-    candidates = _rank_candidates(
-        asof,
-        ctx,
-        params,
-        selection,
-        stats,
-        raw_by_symbol,
-        exclude=frozen,
-    )
-
-    if not candidates:
-        if held and frozen:
-            # 唯一可买的都是已冻结邻居：保持旧仓，不为了"不买邻居"而清仓。
-            ctx.cache[HOLDINGS_CACHE_KEY] = list(held)
-            return held, []
-        ctx.cache[HOLDINGS_CACHE_KEY] = []
-        return [], []
 
     selected = _apply_rotation(
         ctx,
@@ -1128,11 +875,6 @@ def select_etf_dynamic_rotation(
                     }
                 )
 
-    # 新入场：冻结该标的高相关邻居，供持有期内"防重复"使用。
-    for symbol in selected:
-        if symbol not in held:
-            _freeze_neighbors(symbol, asof, ctx, params, selection)
-
     selected_set = set(selected)
     for cand in candidates:
         cand["selected"] = cand["symbol"] in selected_set
@@ -1151,21 +893,6 @@ def _warn_small_panel(ctx: CrossSectionContext) -> None:
     )
 
 
-def _schedule(
-    calendar, ctx, params
-) -> tuple[list[str], list[str]]:
-    """拆出 (月初调仓日, 完整 ISO 周末检查日)。"""
-    rebalance = periodic_decision_dates(calendar, ctx, params)
-    checks: list[str] = []
-    if params.weekly_entry_enabled:
-        checks = decision_dates_by_frequency(calendar, frequency="weekly")
-        first = min(rebalance) if rebalance else ""
-        # 首个调仓日之前还没有"月初空仓"，检查点无意义。
-        if first:
-            checks = [day for day in checks if day >= first]
-    return rebalance, checks
-
-
 def _decision_dates(calendar, ctx, params):
     # 首次生成决策日时提示一次面板规模；不改变决策日结果。
     _warn_small_panel(ctx)
@@ -1174,18 +901,7 @@ def _decision_dates(calendar, ctx, params):
         ctx.cache[CALENDAR_CACHE_KEY] = sorted(
             {str(day)[:10] for day in calendar}
         )
-    rebalance, checks = _schedule(calendar, ctx, params)
-    # 供 select 区分「完整 ISO 周末 check-only 日」。
-    ctx.cache[SCHEDULE_CACHE_KEY] = {
-        "rebalance": set(rebalance),
-        "checks": set(checks),
-    }
-    return sorted(set(rebalance) | set(checks))
-
-
-def _check_days(calendar, ctx, params) -> set[str]:
-    rebalance, checks = _schedule(calendar, ctx, params)
-    return set(checks) - set(rebalance)
+    return periodic_decision_dates(calendar, ctx, params)
 
 
 STRATEGY = CrossSectionStrategySpec(
@@ -1202,15 +918,11 @@ STRATEGY = CrossSectionStrategySpec(
         "Z(M40)−0.1Z(M20)−0.1Z(LOG 5/10 日成交均额比) 选 top-N；叠加 40 日原始斜率>0、"
         "20 日年化波动≤40%、近 10 日涨幅≤10%、综合分>0，选出后再过 RSRS(18,120)>-0.5 "
         "门控，不达标空仓（数据不足放行）；月初新目标与旧仓不同指数但高度相关、"
-        "旧仓仍健康且公平分不落后时保持旧仓。决策日为月初调仓日 + 完整 ISO 周末"
-        "检查日：持仓时周末不动作，空仓时若同一跟踪指数连续两个完整 ISO 周综合分"
-        "居首且 RSRS>-0.5、M40>0、er20≥0.35 则补入场；入场冻结 120 日相关性≥0.8"
-        "（重叠≥60 日）的邻居，持有期内不再买入。"
+        "旧仓仍健康且公平分不落后时保持旧仓。"
     ),
     params_model=EtfDynamicRotationParams,
     select=select_etf_dynamic_rotation,
     decision_dates=_decision_dates,
-    check_days=_check_days,
     default_universe="etf_market",
     requires_symbols=False,
     needs_fundamentals=False,
