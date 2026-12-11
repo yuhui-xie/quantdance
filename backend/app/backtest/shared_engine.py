@@ -131,7 +131,9 @@ def run_shared_backtest(
 
     ``targets_by_date`` 的键是**决策日**（内容已在决策日以 asof 收盘价算好，无未来信息）。
     值可以是等权的 symbol 序列，也可以是 ``{symbol: weight}``；权重按再平衡开始时的
-    总现金分配，权重之和可小于 1（余额留现金），大于 1 时按比例归一。
+    总资产分配，权重之和可小于 1（余额留现金），大于 1 时按比例归一。加权目标按
+    **交易到目标股数**再平衡：只交易与目标股数的差异，权重不变的持仓（如国债）
+    不会被卖出再买回；等权列表保持原有"先清仓再等权买入"语义。
     ``execution_timing`` 决定这些目标何时成交：
     ``same_day_close``=决策日收盘 / ``next_day_open``=下一交易日开盘（默认，更贴近现实）/
     ``next_day_close``=下一交易日收盘。next_day 模式会把目标实际成交日顺延一个交易日，
@@ -259,6 +261,49 @@ def run_shared_backtest(
         if shares_to_sell <= 0:
             shares_to_sell = shares  # 不足一手 -> 清仓
         shares_to_sell = min(shares_to_sell, shares)
+        notional = shares_to_sell * price
+        cost = abs(notional) * max(slippage, 0.0)
+        fee = abs(notional) * max(commission, 0.0)
+        if min_commission > 0:
+            fee = max(fee, min_commission)
+        cost += fee
+        cash += notional - cost
+        basis = average_cost.get(symbol, price)
+        realized = shares_to_sell * (price - basis) - cost
+        realized_pnls.append(float(realized))
+        trades.append({
+            "date": day, "symbol": symbol, "side": "sell", "price": price,
+            "shares": float(shares_to_sell), "cash_after": float(cash),
+            "cost": float(cost), "pnl": float(realized), "reason": reason,
+        })
+        positions[symbol] = shares - shares_to_sell
+        if positions[symbol] <= 0:
+            average_cost.pop(symbol, None)
+            risk.on_close(symbol)
+            if manager:
+                manager.record_sell(symbol)
+
+    def sell_shares(
+        day: str,
+        symbol: str,
+        shares_to_sell: int,
+        reason: str,
+        panel: pd.DataFrame,
+    ) -> None:
+        """按指定股数部分卖出（目标权重再平衡用）；不足一手时按给定股数成交。"""
+        nonlocal cash
+        shares = positions.get(symbol, 0)
+        price = panel.loc[day].get(symbol)
+        if (
+            shares <= 0
+            or shares_to_sell <= 0
+            or price is None
+            or not np.isfinite(float(price))
+            or float(price) <= 0
+        ):
+            return
+        price = float(price)
+        shares_to_sell = min(int(shares_to_sell), shares)
         notional = shares_to_sell * price
         cost = abs(notional) * max(slippage, 0.0)
         fee = abs(notional) * max(commission, 0.0)
@@ -440,24 +485,82 @@ def run_shared_backtest(
                                 for symbol in new_symbols:
                                     buy(day, symbol, budget, fill_panel)
                     else:
-                        for symbol in list(positions):
-                            sell(day, symbol, "rebalance", fill_panel)
-                        positions = {s: n for s, n in positions.items() if n > 0}
                         if target:
                             if weighted_target:
-                                # 自定义权重是**再平衡开始时**的组合占比：用卖出后的
-                                # 总现金一次性分配，避免逐票使用递减的 cash。
-                                rebalance_cash = cash
+                                # 加权目标按"交易到目标股数"再平衡：只交易差异，
+                                # 权重不变的持仓（如国债）不会被卖出再买回。
+                                target_set = set(target)
+                                for symbol in list(positions):
+                                    if symbol not in target_set:
+                                        sell(day, symbol, "rebalance", fill_panel)
+                                positions = {
+                                    s: n for s, n in positions.items() if n > 0
+                                }
+                                exec_row = fill_panel.loc[day]
+                                total_equity = cash
+                                for symbol, shares in positions.items():
+                                    price = exec_row.get(symbol)
+                                    if (
+                                        price is not None
+                                        and np.isfinite(float(price))
+                                        and float(price) > 0
+                                    ):
+                                        total_equity += shares * float(price)
+                                deltas: dict[str, int] = {}
                                 for symbol in target:
-                                    budget = rebalance_cash * target_weights.get(
-                                        symbol, 0.0
+                                    price = exec_row.get(symbol)
+                                    if (
+                                        price is None
+                                        or not np.isfinite(float(price))
+                                        or float(price) <= 0
+                                    ):
+                                        continue
+                                    desired = _lot_shares(
+                                        total_equity
+                                        * target_weights.get(symbol, 0.0),
+                                        float(price),
+                                        lot_size,
                                     )
-                                    buy(day, symbol, budget, fill_panel)
+                                    current = positions.get(symbol, 0)
+                                    if desired != current:
+                                        deltas[symbol] = desired - current
+                                # 先卖超配（释放现金），再买低配。
+                                for symbol, delta in deltas.items():
+                                    if delta < 0:
+                                        sell_shares(
+                                            day,
+                                            symbol,
+                                            -delta,
+                                            "rebalance",
+                                            fill_panel,
+                                        )
+                                for symbol, delta in deltas.items():
+                                    if delta <= 0:
+                                        continue
+                                    price = float(exec_row.get(symbol))
+                                    buy(
+                                        day,
+                                        symbol,
+                                        delta * price,
+                                        fill_panel,
+                                    )
                             else:
-                                # 等权列表保持原有逐票预算语义（不改历史结果）。
+                                # 等权列表保持原有语义：先清仓，再等权买入。
+                                for symbol in list(positions):
+                                    sell(day, symbol, "rebalance", fill_panel)
+                                positions = {
+                                    s: n for s, n in positions.items() if n > 0
+                                }
                                 budget = cash / len(target)
                                 for symbol in target:
                                     buy(day, symbol, budget, fill_panel)
+                        else:
+                            # 目标为空：清仓。
+                            for symbol in list(positions):
+                                sell(day, symbol, "rebalance", fill_panel)
+                            positions = {
+                                s: n for s, n in positions.items() if n > 0
+                            }
 
         if target is not None:
             # 仅作检查的决策日（如双周趋势退出检查）当天零成交时不记 rebalance 行，否则报告
