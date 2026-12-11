@@ -2,7 +2,7 @@
 
 与 ``etf_rotation`` 的固定 config 池 / 按 9 大类发现不同，本策略**不预设行业
 分类**：每个决策日从全市场 ETF 面板出发，按「流动性 → 资产分类 → 跟踪指数身份
-去重 → 收益相关性暴露组聚类」得到动态候选池（通常上百只），再在
+去重 → 收益相关性暴露组聚类」得到动态代表池（按流动性封顶 80 只），再在
 ``eligible_scope`` 中**当天可交易**的标的里标准化，按综合分选 top-N 等权持有。
 
 选池规则（详见 :mod:`app.strategies.cross_section.etf_dynamic_pool`）：
@@ -228,6 +228,15 @@ class EtfDynamicRotationParams(DecisionFrequencyParams):
     pool_max_per_group: int = Field(
         2, ge=1, le=20, description="每个暴露组最多保留的 ETF 数量"
     )
+    pool_max_size: int = Field(
+        80,
+        ge=1,
+        le=1000,
+        description=(
+            "最终代表池按近 120 日成交均额的流动性上限（默认 80）。"
+            "eligible_scope 不截断，仍用于标准化与月度检查。"
+        ),
+    )
     pool_enhanced_separate: bool = Field(
         True,
         description=(
@@ -361,6 +370,7 @@ def monthly_pool_selection(
         min_common_obs=params.pool_min_common_obs,
         corr_threshold=params.pool_corr_threshold,
         max_per_group=params.pool_max_per_group,
+        max_pool_size=params.pool_max_size,
         enhanced_separate=params.pool_enhanced_separate,
         index=_pool_index(ctx, params),
     )
@@ -913,7 +923,7 @@ STRATEGY = CrossSectionStrategySpec(
         "排除跨境/固收/期货商品/REITs，保留境内权益与黄金；按跟踪指数身份去重"
         "（官方指数代码优先，其次清洗名称；增强型按代码单独处理、不互相合并）；再用近 120"
         "日日收益的完整连接聚类（相关 ≥0.9、共同观测 ≥60）形成暴露组，每组最多 2 只、"
-        "按近 120 日成交均额取代表。先筛出 eligible_scope 中当天可交易且因子可算的标的"
+        "按近 120 日成交均额取代表，最终代表池按流动性封顶 80 只。先筛出 eligible_scope 中当天可交易且因子可算的标的"
         "做标准化，再按 "
         "Z(M40)−0.1Z(M20)−0.1Z(LOG 5/10 日成交均额比) 选 top-N；叠加 40 日原始斜率>0、"
         "20 日年化波动≤40%、近 10 日涨幅≤10%、综合分>0，选出后再过 RSRS(18,120)>-0.5 "

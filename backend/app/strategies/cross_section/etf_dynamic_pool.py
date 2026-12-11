@@ -24,9 +24,10 @@
    两组之间所有交叉配对都 ≥ 阈值才允许合并。每个暴露组最多保留
    ``max_per_group``（2）只，按近 ``amount_window_days`` 成交均额取代表。
 
-最终通常得到上百只动态候选——同一跟踪指数的多只 ETF 先收敛成一只，再由相关性
-把"名字不同但涨跌几乎同步"的品种聚成组，组内只留流动性最好的两只。这样既避免
-同一暴露重复押注，也不会像固定行业池那样把新上市/新主题的 ETF 漏掉。
+最终代表池按流动性封顶 80 只——同一跟踪指数的多只 ETF 先收敛成一只，再由相关性
+把"名字不同但涨跌几乎同步"的品种聚成组，组内只留流动性最好的两只，最后按近
+120 日成交均额取前 80。这样既避免同一暴露重复押注，也不会像固定行业池那样把
+新上市/新主题的 ETF 漏掉。
 
 本模块只依赖 stdlib 与 numpy/pandas，不依赖 ``app.strategies.base``，避免循环导入。
 """
@@ -787,6 +788,18 @@ def _dedupe_by_identity(
     return sorted(best.values())
 
 
+def _cap_by_liquidity(
+    symbols: list[str],
+    amounts: Mapping[str, float],
+    cap: int | None,
+) -> list[str]:
+    """按成交均额降序排序，并截断到 ``cap``；``None`` 表示不截断。"""
+    ordered = sorted(symbols, key=lambda s: (-amounts.get(s, 0.0), s))
+    if cap is None:
+        return ordered
+    return ordered[: max(1, int(cap))]
+
+
 def discover_dynamic_etf_pool(
     panel: Mapping[str, Mapping[str, pd.DataFrame]],
     names: Mapping[str, str],
@@ -800,6 +813,7 @@ def discover_dynamic_etf_pool(
     min_common_obs: int = 60,
     corr_threshold: float = 0.9,
     max_per_group: int = 2,
+    max_pool_size: int | None = 80,
     registry: EtfAssetRegistry | None = None,
     official: Mapping[str, ExchangeEtfRecord] | None = None,
     enhanced_separate: bool = True,
@@ -810,6 +824,9 @@ def discover_dynamic_etf_pool(
     输入窗口一律只读 ``date <= asof`` 的行，无前视。``eligible_scope`` 与
     ``representative_pool`` 都按近 ``amount_window_days`` 成交均额降序
     （同额按代码升序），便于复核与稳定回放。
+
+    ``max_pool_size``（默认 80）是**最终代表池**的流动性上限：按成交均额取前 N。
+    ``eligible_scope`` 不截断，仍作为标准化全域/月度检查的合格范围。
     """
     pool_index = (
         index
@@ -862,7 +879,10 @@ def discover_dynamic_etf_pool(
     # 4) 相关性暴露组聚类。共同观测不足的配对不参与合并。
     returns = _returns_frame(pool_index, deduped, asof_d, corr_window_days)
     if returns.empty or len(returns.columns) <= 1:
-        return EtfPoolSelection(eligible_scope, deduped)
+        return EtfPoolSelection(
+            eligible_scope,
+            _cap_by_liquidity(deduped, selection_amounts, max_pool_size),
+        )
     corr = returns.corr(min_periods=max(2, int(min_common_obs)))
     groups = _complete_link_groups(
         corr,
@@ -879,10 +899,11 @@ def discover_dynamic_etf_pool(
         )
         selected.extend(ranked[: max(1, int(max_per_group))])
 
-    selected.sort(
-        key=lambda symbol: (-selection_amounts.get(symbol, 0.0), symbol)
+    # 6) 最终代表池按流动性封顶（默认 80），eligible_scope 不截断。
+    return EtfPoolSelection(
+        eligible_scope,
+        _cap_by_liquidity(selected, selection_amounts, max_pool_size),
     )
-    return EtfPoolSelection(eligible_scope, selected)
 
 
 def discover_dynamic_etf_pool_details(
@@ -950,6 +971,7 @@ def etf_dynamic_pool_meta() -> dict[str, object]:
         "official_metadata": "app.data_sources.exchange_etf_metadata (SSE/FUND_LIST, SZSE fund_etf + 1000_lf)",
         "correlation": "120-day daily returns, pairwise complete obs >= 60, complete-linkage at 0.9",
         "group_cap": 2,
+        "pool_cap": 80,
         "representative": "highest average amount in the last 120 trading sessions",
         "reused_by": ("etf_rotation_dynamic",),
     }

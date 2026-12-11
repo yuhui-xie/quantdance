@@ -52,6 +52,7 @@
     "pool_min_common_obs": 60,
     "pool_corr_threshold": 0.9,
     "pool_max_per_group": 2,
+    "pool_max_size": 80,
     "pool_enhanced_separate": true,
     "pool_use_official_metadata": true,
     "pool_official_refresh": false,
