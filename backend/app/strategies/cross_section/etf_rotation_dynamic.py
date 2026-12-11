@@ -28,7 +28,9 @@
    收盘≥MA40、未过滤公平分≥第一名-0.5、新旧 120 日收益相关≥0.9（重叠≥60 日），
    则保持旧仓，不轮动到新目标；
 8. **空仓兜底**：所有买入路径为空时，目标持仓改为国债 ETF（默认 511010），
-   而不是留现金。
+   而不是留现金；
+9. **目标权重**：``target_vol = clip(0.18 + 0.06×max(0, score−1.5), 0.18, 0.40)``，
+   ``weight = min(1/N, (1/N)×target_vol/max(VOL_20, 0.05))``；差额留现金。
 
 选池接口返回 ``(eligible_scope, representative_pool)``：前者是尚未身份去重/聚类的
 合格范围，后者是最终代表池；前者同时作为标准化全域。每个自然月第一次调用时以
@@ -780,6 +782,62 @@ def _with_flat_bond(
     return [symbol], list(candidates) + [detail]
 
 
+def _target_weights(
+    selected: list[str],
+    candidates: list[dict[str, Any]],
+    fair_scores: dict[str, float],
+    raw_by_symbol: dict[str, dict[str, Any]],
+    ctx: CrossSectionContext,
+    asof: str,
+    params: EtfDynamicRotationParams,
+) -> dict[str, float]:
+    """按 target_vol / VOL_20 计算权重，等权 1/N 为上限，余额留现金。
+
+    ``target_vol = clip(0.18 + 0.06 * max(0, score - 1.5), 0.18, 0.40)``
+    ``weight = min(1/N, (1/N) * target_vol / max(VOL_20, 0.05))``
+    """
+    n = len(selected)
+    if n == 0:
+        return {}
+    by_symbol = {c["symbol"]: c for c in candidates}
+    weights: dict[str, float] = {}
+    for symbol in selected:
+        cand = by_symbol.get(symbol)
+        if cand is not None and cand.get("role") == "bond_fallback":
+            weights[symbol] = 1.0
+            cand["weight"] = 1.0
+            continue
+        score = cand.get("score") if cand is not None else fair_scores.get(symbol)
+        if score is None:
+            score = 0.0
+        raw = raw_by_symbol.get(symbol)
+        if raw is None:
+            payload = ctx.panel.get(symbol)
+            value_df = payload.get("value") if payload else None
+            raw = _raw_factors(value_df, asof, params)
+        closes = raw["closes"] if raw is not None else np.array([])
+        vol = (
+            annualized_volatility(closes, params.vol_lookback)
+            if len(closes) >= params.vol_lookback + 1
+            else None
+        )
+        if vol is None or not np.isfinite(vol):
+            vol = 0.05
+        target_vol = min(
+            0.40, max(0.18, 0.18 + 0.06 * max(0.0, float(score) - 1.5))
+        )
+        weight = min(
+            1.0 / n,
+            (1.0 / n) * target_vol / max(float(vol), 0.05),
+        )
+        weights[symbol] = float(weight)
+        if cand is not None:
+            cand["target_vol"] = float(target_vol)
+            cand["vol_20"] = float(vol)
+            cand["weight"] = float(weight)
+    return weights
+
+
 def select_etf_dynamic_rotation(
     asof: str,
     ctx: CrossSectionContext,
@@ -958,6 +1016,26 @@ def select_etf_dynamic_rotation(
             selected, candidates, asof, ctx, params, reason="flat_after_gates"
         )
 
+    # 保证每个选中标的都有明细行（旧仓可能只在 fair_scores 里），再算目标权重。
+    known = {c["symbol"] for c in candidates}
+    for symbol in selected:
+        if symbol in known:
+            continue
+        candidates.append(
+            {
+                "symbol": symbol,
+                "name": ctx.names.get(symbol, ""),
+                "asof": str(asof)[:10],
+                "score": fair_scores.get(symbol),
+                "role": "held",
+                "rank": len(candidates) + 1,
+            }
+        )
+        known.add(symbol)
+    _target_weights(
+        selected, candidates, fair_scores, raw_by_symbol, ctx, asof, params
+    )
+
     selected_set = set(selected)
     for cand in candidates:
         cand["selected"] = cand["symbol"] in selected_set
@@ -1001,7 +1079,8 @@ STRATEGY = CrossSectionStrategySpec(
         "Z(M40)−0.1Z(M20)−0.1Z(LOG 5/10 日成交均额比) 选 top-N；叠加 40 日原始斜率>0、"
         "20 日年化波动≤40%、近 10 日涨幅≤10%、综合分>0，选出后再过 RSRS(18,120)>-0.5 "
         "门控，不达标空仓（数据不足放行）；月初新目标与旧仓不同指数但高度相关、"
-        "旧仓仍健康且公平分不落后时保持旧仓；空仓时目标改为国债 ETF 511010。"
+        "旧仓仍健康且公平分不落后时保持旧仓；空仓时目标改为国债 ETF 511010；"
+        "仓位按 target_vol/VOL_20 缩放、以等权为上限，差额留现金。"
     ),
     params_model=EtfDynamicRotationParams,
     select=select_etf_dynamic_rotation,

@@ -12,6 +12,36 @@ from app.backtest_engine import metrics_from_equity
 from app.backtest.risk_control import ExitAction, RiskControl
 from app.position_management import PositionManagementPolicy, PositionManager
 
+# 目标持仓：等权列表，或 {symbol: weight}（权重之和可 <1，余额留现金）。
+TargetSpec = Sequence[str] | Mapping[str, float]
+
+
+def _normalize_target_spec(
+    raw: TargetSpec,
+    columns: Sequence[str],
+) -> tuple[list[str], dict[str, float], bool]:
+    """把目标规格规范化为 (有序 symbol 列表, 权重映射, 是否自定义权重)。"""
+    columns_set = set(columns)
+    if isinstance(raw, Mapping):
+        weights: dict[str, float] = {}
+        for symbol, weight in raw.items():
+            symbol = str(symbol)
+            if symbol not in columns_set:
+                continue
+            try:
+                value = float(weight)
+            except (TypeError, ValueError):
+                continue
+            if np.isfinite(value) and value > 0:
+                weights[symbol] = value
+        total = float(sum(weights.values()))
+        if total > 1.0:
+            weights = {symbol: value / total for symbol, value in weights.items()}
+        return list(weights), weights, True
+    target = list(dict.fromkeys(s for s in raw if s in columns_set))
+    equal = {s: 1.0 / len(target) for s in target} if target else {}
+    return target, equal, False
+
 
 @dataclass
 class SharedBacktestResult:
@@ -79,7 +109,7 @@ def _lot_shares(cash: float, price: float, lot_size: int) -> int:
 def run_shared_backtest(
     close_panel: pd.DataFrame,
     *,
-    targets_by_date: Mapping[str, Sequence[str]],
+    targets_by_date: Mapping[str, TargetSpec],
     initial_cash: float,
     commission: float = 0.0003,
     min_commission: float = 5.0,
@@ -100,6 +130,8 @@ def run_shared_backtest(
     """按日期目标映射执行共享账户回测；仅映射中出现的交易日进行换仓。
 
     ``targets_by_date`` 的键是**决策日**（内容已在决策日以 asof 收盘价算好，无未来信息）。
+    值可以是等权的 symbol 序列，也可以是 ``{symbol: weight}``；权重按再平衡开始时的
+    总现金分配，权重之和可小于 1（余额留现金），大于 1 时按比例归一。
     ``execution_timing`` 决定这些目标何时成交：
     ``same_day_close``=决策日收盘 / ``next_day_open``=下一交易日开盘（默认，更贴近现实）/
     ``next_day_close``=下一交易日收盘。next_day 模式会把目标实际成交日顺延一个交易日，
@@ -133,8 +165,8 @@ def run_shared_backtest(
 
     # 决策日 → 目标（内容已在决策日算好，仅过滤到交易日历）。
     decision_by_day = {
-        str(day)[:10]: list(symbols)
-        for day, symbols in targets_by_date.items()
+        str(day)[:10]: spec
+        for day, spec in targets_by_date.items()
         if str(day)[:10] in calendar_set
     }
     if not decision_by_day:
@@ -162,7 +194,7 @@ def run_shared_backtest(
     # decision_of_exec 记录每个成交日由哪个决策日产生，供上层把该决策的完整
     # 候选 selection（名称/rank/score 等）回接到对应调仓记录上。next_day 模式下
     # 成交日 != 决策日，若只用成交日去关联会把 selection 全部关联丢。
-    targets: dict[str, list[str]] = {}
+    targets: dict[str, TargetSpec] = {}
     decision_of_exec: dict[str, str] = {}
     for decision_day in sorted(decision_by_day):
         exec_day = exec_date_of[decision_day]
@@ -180,7 +212,7 @@ def run_shared_backtest(
     rebalances: list[dict[str, Any]] = []
     realized_pnls: list[float] = []
     equity_values: list[float] = []
-    previous_target: tuple[str, ...] | None = None
+    previous_target: tuple[tuple[str, float], ...] | None = None
 
     def sell(day: str, symbol: str, reason: str, panel: pd.DataFrame) -> None:
         nonlocal cash
@@ -295,19 +327,25 @@ def run_shared_backtest(
         row = close_panel.loc[day]
         trades_before = len(trades)
         target: list[str] | None = None
+        target_weights: dict[str, float] = {}
+        weighted_target = False
         sold_today: set[str] = set()
         opened_today: set[str] = set()
         target_changed = False
 
         if day in targets:
-            target = list(
-                dict.fromkeys(
-                    symbol
-                    for symbol in targets[day]
-                    if symbol in close_panel.columns
-                )
+            target, target_weights, weighted_target = _normalize_target_spec(
+                targets[day], close_panel.columns
             )
-            normalized_target = tuple(target)
+            if weighted_target and manager:
+                raise ValueError(
+                    "position_management 与自定义目标权重不兼容："
+                    "请使用等权目标列表，或关闭 position_management。"
+                )
+            normalized_target = tuple(
+                (symbol, round(float(target_weights.get(symbol, 0.0)), 8))
+                for symbol in target
+            )
             target_changed = normalized_target != previous_target
             previous_target = normalized_target
 
@@ -382,17 +420,44 @@ def run_shared_backtest(
                             s for s in (target or []) if positions.get(s, 0) <= 0
                         ]
                         if new_symbols:
-                            budget = cash / len(new_symbols)
-                            for symbol in new_symbols:
-                                buy(day, symbol, budget, fill_panel)
+                            if weighted_target:
+                                weight_sum = float(
+                                    sum(
+                                        target_weights.get(s, 0.0)
+                                        for s in new_symbols
+                                    )
+                                )
+                                if weight_sum > 0:
+                                    for symbol in new_symbols:
+                                        budget = cash * (
+                                            target_weights.get(symbol, 0.0)
+                                            / weight_sum
+                                        )
+                                        buy(day, symbol, budget, fill_panel)
+                            else:
+                                # 等权列表保持原有增量语义。
+                                budget = cash / len(new_symbols)
+                                for symbol in new_symbols:
+                                    buy(day, symbol, budget, fill_panel)
                     else:
                         for symbol in list(positions):
                             sell(day, symbol, "rebalance", fill_panel)
                         positions = {s: n for s, n in positions.items() if n > 0}
                         if target:
-                            budget = cash / len(target)
-                            for symbol in target:
-                                buy(day, symbol, budget, fill_panel)
+                            if weighted_target:
+                                # 自定义权重是**再平衡开始时**的组合占比：用卖出后的
+                                # 总现金一次性分配，避免逐票使用递减的 cash。
+                                rebalance_cash = cash
+                                for symbol in target:
+                                    budget = rebalance_cash * target_weights.get(
+                                        symbol, 0.0
+                                    )
+                                    buy(day, symbol, budget, fill_panel)
+                            else:
+                                # 等权列表保持原有逐票预算语义（不改历史结果）。
+                                budget = cash / len(target)
+                                for symbol in target:
+                                    buy(day, symbol, budget, fill_panel)
 
         if target is not None:
             # 仅作检查的决策日（如双周趋势退出检查）当天零成交时不记 rebalance 行，否则报告
@@ -404,7 +469,7 @@ def run_shared_backtest(
                     "date": day,
                     "decision_date": decision_day,
                     "targets": target,
-                    "weights": {s: 1.0 / len(target) for s in target} if target else {},
+                    "weights": dict(target_weights) if target else {},
                     "cash": float(cash),
                 })
             holdings.append({

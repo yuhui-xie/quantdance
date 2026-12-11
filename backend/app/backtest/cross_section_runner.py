@@ -173,6 +173,30 @@ def _apply_universe_fundamental_filter(
     return kept, "；".join(warnings)
 
 
+def _target_spec_from_details(
+    targets: list[str],
+    details: list[dict[str, Any]] | None,
+) -> list[str] | dict[str, float]:
+    """从选股明细的 ``weight`` 字段构造加权目标；缺失或不完整时退回等权列表。
+
+    只有全部选中标的都有正的 ``weight`` 时才用权重映射，避免半套权重导致
+    与等权语义混淆。
+    """
+    if not targets or not details:
+        return targets
+    weight_by_symbol: dict[str, float] = {}
+    for row in details:
+        symbol = row.get("symbol")
+        if symbol not in targets or not row.get("selected"):
+            continue
+        weight = row.get("weight")
+        if isinstance(weight, (int, float)) and np.isfinite(float(weight)) and float(weight) > 0:
+            weight_by_symbol[symbol] = float(weight)
+    if len(weight_by_symbol) != len(targets):
+        return targets
+    return {symbol: weight_by_symbol[symbol] for symbol in targets}
+
+
 def _load_panel(
     symbols: list[str],
     request: BacktestRequest,
@@ -465,12 +489,12 @@ def run_cross_section_backtest(
     if not decision_dates:
         raise ValueError("指定区间内无决策日")
 
-    targets_by_date: dict[str, list[str]] = {}
+    targets_by_date: dict[str, list[str] | dict[str, float]] = {}
     selection_by_date: dict[str, list[dict[str, Any]]] = {}
     total_dates = len(decision_dates)
     for done, asof in enumerate(decision_dates, start=1):
         targets, details = spec.select(asof, context, params)
-        targets_by_date[asof] = targets
+        targets_by_date[asof] = _target_spec_from_details(targets, details)
         selection_by_date[asof] = details
         if progress is not None:
             picked = ",".join(targets[:5]) or "空仓"
@@ -499,7 +523,9 @@ def run_cross_section_backtest(
         compute_asof = _latest_asof(panel, None)
         tail_targets, tail_details = spec.select(compute_asof, context, params)
         decision_dates.append(nominal)
-        targets_by_date[nominal] = tail_targets
+        targets_by_date[nominal] = _target_spec_from_details(
+            tail_targets, tail_details
+        )
         selection_by_date[nominal] = tail_details
         tail_note = (
             f"end_date {end} 所在月份 {requested_month} 尚无交易数据，报告末尾以最新"
