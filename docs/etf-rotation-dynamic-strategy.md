@@ -276,9 +276,14 @@ score = Z(M40) − 0.1 × Z(M20) − 0.1 × Z(LOG(5日均额/10日均额))
 
 - `hold_bond_when_flat=true`（默认）启用；
 - `flat_bond_symbol` 默认 `511010`；
-- 诊断行标 `role=bond_fallback`、`reason`；
+- 诊断行标 `role=bond_fallback`、`reason`、`weight=1.0`；
 - 若该 ETF 不在面板中会报错；当日停牌/涨跌停则告警并留现金；
 - 买入后写入当前持仓缓存，下个月若仍空仓会继续持有它。
+
+**闲置资金也买国债**：`use_bond_for_idle_cash=true`（默认）时，若选中标的的
+权重之和 <1，把差额（闲置资金）全部配置到同一只国债 ETF，诊断行标
+`role=bond_idle_cash`、`reason=idle_cash`、`weight=<残差>`。这样目标权重合计
+≈1，剩余现金只剩整手/费用零头。关闭该开关则闲置资金留现金。
 
 ### 2.6 目标仓位权重
 
@@ -289,7 +294,8 @@ target_vol = clip(0.18 + 0.06 × MAX(0, score − 1.5), 0.18, 0.40)
 weight     = MIN(1/N, (1/N) × target_vol / MAX(VOL_20, 0.05))
 ```
 
-- 权重以等权 `1/N` 为上限；波动率高于目标波动时按比例降权，差额留现金；
+- 权重以等权 `1/N` 为上限；波动率高于目标波动时按比例降权，差额默认买入国债
+  ETF（`use_bond_for_idle_cash=true`），关闭时才留现金；
 - 多标的总权重可小于 1，引擎按“再平衡开始时总现金 × 权重”分配；
 - 权重变化本身也会触发再平衡（引擎比较 `(symbol, weight)` 签名）；
 - 空仓国债兜底权重为 1.0；旧仓保持时同样按公式算权重；
@@ -352,7 +358,8 @@ weight     = MIN(1/N, (1/N) × target_vol / MAX(VOL_20, 0.05))
 | `keep_old_score_gap` | 0.5 | 旧仓公平分允许落后第一名的分差 |
 | `keep_old_ma_days` | 40 | 旧仓收盘价比较的均线窗口 |
 | `hold_bond_when_flat` | true | 空仓时持有国债 ETF |
-| `flat_bond_symbol` | 511010 | 空仓兜底国债 ETF 代码 |
+| `flat_bond_symbol` | 511010 | 空仓兜底/闲置资金国债 ETF 代码 |
+| `use_bond_for_idle_cash` | true | 权重残差买入国债 ETF |
 | `pool_min_listing_days` | 182 | 上市时长门槛（自然日） |
 | `pool_amount_window_days` | 120 | 流动性窗口（交易日） |
 | `pool_min_positive_days` | 60 | 窗口内最少正成交额日数 |

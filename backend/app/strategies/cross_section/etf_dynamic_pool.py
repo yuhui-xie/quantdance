@@ -626,6 +626,11 @@ class EtfDynamicPoolIndex:
     # 上市日：优先交易所官方 listingDate，缺失时回退首根 K 线日期。
     listing_dates: dict[str, np.datetime64] = field(default_factory=dict)
     amounts: dict[str, np.ndarray] = field(default_factory=dict)
+    # 与 dates 对齐的收盘价；打分只读 date<=asof 的尾部。
+    closes: dict[str, np.ndarray] = field(default_factory=dict)
+    # 正成交额且 close>0 的日期/金额（与 amount_history 口径一致），供量能比二分。
+    amount_pos_dates: dict[str, np.ndarray] = field(default_factory=dict)
+    amount_pos: dict[str, np.ndarray] = field(default_factory=dict)
     pct_dates: dict[str, np.ndarray] = field(default_factory=dict)
     pct_values: dict[str, np.ndarray] = field(default_factory=dict)
 
@@ -711,7 +716,14 @@ def build_etf_dynamic_pool_index(
         rows = np.flatnonzero(valid)[order][keep]
 
         amounts = _aligned_column(value_df, rows, "amount")
+        closes = _aligned_column(value_df, rows, "close")
         pct = _aligned_column(value_df, rows, "pct_change")
+        pos_amount = (
+            np.isfinite(amounts)
+            & (amounts > 0)
+            & np.isfinite(closes)
+            & (closes > 0)
+        )
 
         index.identities[symbol] = tracking_identity(
             symbol,
@@ -724,52 +736,81 @@ def build_etf_dynamic_pool_index(
         index.dates[symbol] = days
         index.listing_dates[symbol] = _listing_date(record, days[0])
         index.amounts[symbol] = amounts
+        index.closes[symbol] = closes
+        index.amount_pos_dates[symbol] = days[pos_amount]
+        index.amount_pos[symbol] = amounts[pos_amount]
         pct_ok = np.isfinite(pct)
         index.pct_dates[symbol] = days[pct_ok]
         index.pct_values[symbol] = pct[pct_ok] / 100.0
     return index
 
 
-def _returns_frame(
+def _correlation_matrix(
     index: EtfDynamicPoolIndex,
     symbols: list[str],
     asof_d: np.datetime64,
     window_days: int,
-) -> pd.DataFrame:
-    """构造候选在截至 asof 最近 ``window_days`` 个交易日上的日收益矩阵。
+    min_obs: int,
+) -> np.ndarray:
+    """向量化计算候选两两 Pearson 相关（配对完整观测，少 ``min_obs`` 置 NaN）。
 
-    交易日窗口取候选 pct 日期的并集尾部，保证所有标的使用同一段日历；某票停牌/
-    未上市造成的缺失保留为 NaN，由 ``DataFrame.corr(min_periods=...)`` 按配对
-    完整观测计算。
+    收益矩阵只写一次（numpy 花式索引），再用矩阵乘法一次性得到每对标的的
+    共同观测数、均值、协方差与方差，避免逐对 pandas corr。
     """
+    n = len(symbols)
+    corr = np.full((n, n), np.nan, dtype=float)
+    if n == 0:
+        return corr
+
     all_dates: set[np.datetime64] = set()
     for symbol in symbols:
         dates = index.pct_dates[symbol]
         cutoff = int(np.searchsorted(dates, asof_d, side="right"))
         if cutoff:
-            all_dates.update(dates[max(0, cutoff - window_days):cutoff].tolist())
+            all_dates.update(
+                dates[max(0, cutoff - window_days):cutoff].tolist()
+            )
     if not all_dates:
-        return pd.DataFrame()
-    window = pd.to_datetime(sorted(all_dates)[-window_days:])
-    columns: dict[str, pd.Series] = {}
-    for symbol in symbols:
+        return corr
+    window = np.array(sorted(all_dates)[-window_days:], dtype="datetime64[D]")
+    returns = np.full((n, len(window)), np.nan, dtype=float)
+    for row, symbol in enumerate(symbols):
         dates = index.pct_dates[symbol]
         cutoff = int(np.searchsorted(dates, asof_d, side="right"))
         if cutoff == 0:
-            columns[symbol] = pd.Series(np.nan, index=window)
             continue
         start = max(0, cutoff - window_days)
-        series = pd.Series(
-            index.pct_values[symbol][start:cutoff],
-            index=pd.to_datetime(dates[start:cutoff]),
-        )
-        columns[symbol] = series.reindex(window)
-    # 一次性构造，避免逐列 insert 造成的 DataFrame 碎片化警告与额外开销。
-    return pd.DataFrame(columns, index=window)
+        tail_dates = dates[start:cutoff]
+        positions = np.searchsorted(window, tail_dates)
+        valid = positions < len(window)
+        returns[row, positions[valid]] = index.pct_values[symbol][start:cutoff][
+            valid
+        ]
+
+    valid = np.isfinite(returns)
+    mask = valid.astype(float)
+    count = mask @ mask.T
+    values = np.where(valid, returns, 0.0)
+    sum_x = values @ mask.T
+    sum_xy = values @ values.T
+    sum_xx = (values * values) @ mask.T
+    min_count = max(2, int(min_obs))
+    with np.errstate(invalid="ignore", divide="ignore"):
+        mean_x = sum_x / count
+        mean_y = sum_x.T / count
+        cov = sum_xy / count - mean_x * mean_y
+        var_x = sum_xx / count - mean_x * mean_x
+        var_y = sum_xx.T / count - mean_y * mean_y
+        corr = cov / np.sqrt(var_x * var_y)
+    corr[count < min_count] = np.nan
+    corr[~np.isfinite(corr)] = np.nan
+    diagonal = np.diag(count) >= min_count
+    np.fill_diagonal(corr, np.where(diagonal, 1.0, np.nan))
+    return corr
 
 
 def _complete_link_groups(
-    corr: pd.DataFrame,
+    corr: np.ndarray,
     symbols: list[str],
     *,
     threshold: float,
@@ -788,7 +829,7 @@ def _complete_link_groups(
         return [list(symbols)] if symbols else []
 
     pos = {symbol: i for i, symbol in enumerate(symbols)}
-    values = corr.to_numpy(dtype=float)
+    values = np.asarray(corr, dtype=float)
     finite = np.isfinite(values)
 
     # 向量化取上三角中相关 ≥ 阈值的配对，避免 n 较大时的 Python 双层循环。
@@ -941,13 +982,13 @@ def discover_dynamic_etf_pool(
         return EtfPoolSelection(eligible_scope, deduped)
 
     # 4) 相关性暴露组聚类。共同观测不足的配对不参与合并。
-    returns = _returns_frame(pool_index, deduped, asof_d, corr_window_days)
-    if returns.empty or len(returns.columns) <= 1:
-        return EtfPoolSelection(
-            eligible_scope,
-            _cap_by_liquidity(deduped, selection_amounts, max_pool_size),
-        )
-    corr = returns.corr(min_periods=max(2, int(min_common_obs)))
+    corr = _correlation_matrix(
+        pool_index,
+        deduped,
+        asof_d,
+        corr_window_days,
+        min_common_obs,
+    )
     groups = _complete_link_groups(
         corr,
         deduped,

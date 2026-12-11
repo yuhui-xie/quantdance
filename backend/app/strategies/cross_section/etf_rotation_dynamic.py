@@ -30,7 +30,8 @@
 8. **空仓兜底**：所有买入路径为空时，目标持仓改为国债 ETF（默认 511010），
    而不是留现金；
 9. **目标权重**：``target_vol = clip(0.18 + 0.06×max(0, score−1.5), 0.18, 0.40)``，
-   ``weight = min(1/N, (1/N)×target_vol/max(VOL_20, 0.05))``；差额留现金。
+   ``weight = min(1/N, (1/N)×target_vol/max(VOL_20, 0.05))``；权重残差默认也买入
+   国债 ETF（511010），不再留闲置现金。
 
 选池接口返回 ``(eligible_scope, representative_pool)``：前者是尚未身份去重/聚类的
 合格范围，后者是最终代表池；前者同时作为标准化全域。每个自然月第一次调用时以
@@ -52,7 +53,6 @@ import sys
 from typing import Any, Literal
 
 import numpy as np
-import pandas as pd
 from pydantic import Field
 
 from app.data_sources.exchange_etf_metadata import load_exchange_etf_metadata
@@ -76,7 +76,6 @@ from app.strategies.cross_section.etf_dynamic_pool import (
 )
 from app.strategies.cross_section.etf_rotation import (
     annualized_volatility,
-    log_amount_spike,
     recent_gain,
 )
 
@@ -214,7 +213,14 @@ class EtfDynamicRotationParams(DecisionFrequencyParams):
         ),
     )
     flat_bond_symbol: str = Field(
-        "511010", description="空仓兜底使用的国债 ETF 代码"
+        "511010", description="空仓兜底/闲置资金使用的国债 ETF 代码"
+    )
+    use_bond_for_idle_cash: bool = Field(
+        True,
+        description=(
+            "目标权重之和<1 时，把剩余权重（闲置资金）全部配置到国债 ETF"
+            f"（flat_bond_symbol，默认 511010）。"
+        ),
     )
 
     # ---- 动态池 ----
@@ -428,21 +434,36 @@ def _absolute_filter_failure(
     return None
 
 
+def _asof_np(asof: str) -> np.datetime64:
+    return np.datetime64(str(asof)[:10], "D")
+
+
 def _raw_factors(
-    value_df: Any,
-    asof: str,
+    symbol: str,
+    index: Any,
+    asof_d: np.datetime64,
     params: EtfDynamicRotationParams,
 ) -> dict[str, Any] | None:
-    """计算综合分所需的三个原始因子；任一不可得返回 None。
+    """用预建的有序 numpy 数组计算三个原始因子；任一不可得返回 None。
 
     - ``m40``：近 slope_days 日归一化收盘价回归斜率×R²；
     - ``m20``：近 short_term_slope_days 日同口径斜率；
     - ``amount_log``：LOG(近 5 日成交均额 / 紧邻其前 10 日成交均额)。
+
+    ``index`` 是 :class:`EtfDynamicPoolIndex`；日期用 ``searchsorted`` 二分，
+    只读 ``date<=asof`` 的尾部，不再逐票做 pandas 切片。
     """
-    if value_df is None or getattr(value_df, "empty", True):
+    dates = index.dates.get(symbol)
+    if dates is None or len(dates) == 0:
         return None
-    history = price_history(value_df, asof)
-    closes = history["close"].astype(float).to_numpy() if len(history) else np.array([])
+    cutoff = int(np.searchsorted(dates, asof_d, side="right"))
+    if cutoff == 0:
+        return None
+    closes = index.closes.get(symbol)
+    if closes is None:
+        return None
+    closes = closes[:cutoff]
+    closes = closes[np.isfinite(closes) & (closes > 0)]
     if len(closes) < max(params.slope_days, params.short_term_slope_days):
         return None
     m40 = slope_momentum(closes, params.slope_days)
@@ -454,26 +475,39 @@ def _raw_factors(
         or not np.isfinite(m20)
     ):
         return None
-    amount_log = log_amount_spike(
-        value_df,
-        asof,
-        params.amount_recent_days,
-        params.amount_baseline_days,
-    )
-    if amount_log is None or not np.isfinite(amount_log):
+
+    amount_dates = index.amount_pos_dates.get(symbol)
+    amounts = index.amount_pos.get(symbol)
+    if amount_dates is None or amounts is None:
+        return None
+    amount_cutoff = int(np.searchsorted(amount_dates, asof_d, side="right"))
+    need = params.amount_recent_days + params.amount_baseline_days
+    if amount_cutoff < need:
+        return None
+    recent = amounts[amount_cutoff - params.amount_recent_days:amount_cutoff]
+    baseline = amounts[
+        amount_cutoff - need:amount_cutoff - params.amount_recent_days
+    ]
+    recent_mean = float(recent.mean())
+    baseline_mean = float(baseline.mean())
+    if recent_mean <= 0 or baseline_mean <= 0:
+        return None
+    amount_log = float(np.log(recent_mean / baseline_mean))
+    if not np.isfinite(amount_log):
         return None
     return {
         "closes": closes,
         "n_bars": len(closes),
         "m40": float(m40),
         "m20": float(m20),
-        "amount_log": float(amount_log),
+        "amount_log": amount_log,
     }
 
 
 def _pool_factor_stats(
     selection: EtfPoolSelection,
     ctx: CrossSectionContext,
+    index: Any,
     asof: str,
     params: EtfDynamicRotationParams,
 ) -> tuple[dict[str, tuple[float, float]], int, dict[str, dict[str, Any]]]:
@@ -487,6 +521,7 @@ def _pool_factor_stats(
     """
     values: dict[str, list[float]] = {"m40": [], "m20": [], "amount_log": []}
     raw_by_symbol: dict[str, dict[str, Any]] = {}
+    asof_d = _asof_np(asof)
     for symbol in selection.eligible_scope:
         payload = ctx.panel.get(symbol)
         value_df = payload.get("value") if payload else None
@@ -500,7 +535,7 @@ def _pool_factor_stats(
             limit_pct_threshold=params.limit_pct_threshold,
         ) is None:
             continue
-        raw = _raw_factors(value_df, asof, params)
+        raw = _raw_factors(symbol, index, asof_d, params)
         if raw is None:
             continue
         # 3 道绝对过滤在标准化之前生效：z 的均值/标准差只取合格标的。
@@ -613,55 +648,46 @@ def _rsrs_gate(
     return allowed
 
 
-def _daily_return_series(value_df: Any, asof: str) -> pd.Series:
-    """取截至 asof 的日收益序列（小数，日期索引）；优先用面板的 pct_change。"""
-    if value_df is None or getattr(value_df, "empty", True):
-        return pd.Series(dtype=float)
-    if "date" not in value_df.columns:
-        return pd.Series(dtype=float)
-    cols = ["date"] + [
-        c for c in ("pct_change", "close") if c in value_df.columns
-    ]
-    frame = value_df.loc[
-        value_df["date"].astype(str).str[:10] <= str(asof)[:10], cols
-    ].copy()
-    frame["date"] = pd.to_datetime(frame["date"], errors="coerce")
-    frame = (
-        frame.dropna(subset=["date"])
-        .sort_values("date")
-        .drop_duplicates("date", keep="last")
-    )
-    if "pct_change" in frame.columns:
-        values = pd.to_numeric(frame["pct_change"], errors="coerce") / 100.0
-    else:
-        values = pd.to_numeric(frame["close"], errors="coerce").pct_change()
-    series = pd.Series(values.to_numpy(dtype=float), index=frame["date"])
-    return series.dropna()
-
-
-def _return_correlation(
-    old_value: Any,
-    new_value: Any,
-    asof: str,
+def _pair_correlation(
+    index: Any,
+    old_symbol: str,
+    new_symbol: str,
+    asof_d: np.datetime64,
     window: int,
     min_obs: int,
 ) -> tuple[float | None, int]:
-    """新旧标的近 ``window`` 日收益相关；重叠不足 ``min_obs`` 返回 (None, n)。"""
-    old_ret = _daily_return_series(old_value, asof)
-    new_ret = _daily_return_series(new_value, asof)
-    if old_ret.empty or new_ret.empty:
+    """用预建收益数组算新旧标的近 ``window`` 日相关；重叠不足返回 (None, n)。"""
+    old_dates = index.pct_dates.get(old_symbol)
+    new_dates = index.pct_dates.get(new_symbol)
+    old_values = index.pct_values.get(old_symbol)
+    new_values = index.pct_values.get(new_symbol)
+    if (
+        old_dates is None
+        or new_dates is None
+        or old_values is None
+        or new_values is None
+    ):
         return None, 0
-    joined = pd.concat(
-        [old_ret.rename("old"), new_ret.rename("new")],
-        axis=1,
-        join="inner",
-    ).dropna().tail(window)
-    if len(joined) < min_obs:
-        return None, len(joined)
-    corr = float(joined["old"].corr(joined["new"]))
+    common, old_idx, new_idx = np.intersect1d(
+        old_dates, new_dates, return_indices=True
+    )
+    mask = common <= asof_d
+    common, old_idx, new_idx = common[mask], old_idx[mask], new_idx[mask]
+    if len(common) > window:
+        common = common[-window:]
+        old_idx = old_idx[-window:]
+        new_idx = new_idx[-window:]
+    overlap = len(common)
+    if overlap < min_obs:
+        return None, overlap
+    old_returns = old_values[old_idx]
+    new_returns = new_values[new_idx]
+    if np.std(old_returns) == 0 or np.std(new_returns) == 0:
+        return None, overlap
+    corr = float(np.corrcoef(old_returns, new_returns)[0, 1])
     if not np.isfinite(corr):
-        return None, len(joined)
-    return corr, len(joined)
+        return None, overlap
+    return corr, overlap
 
 
 def _keep_old_candidate(
@@ -669,6 +695,7 @@ def _keep_old_candidate(
     new_symbol: str,
     asof: str,
     ctx: CrossSectionContext,
+    index: Any,
     params: EtfDynamicRotationParams,
     stats: dict[str, tuple[float, float]],
     fair_scores: dict[str, float],
@@ -686,7 +713,7 @@ def _keep_old_candidate(
         limit_pct_threshold=params.limit_pct_threshold,
     ) is None:
         return None
-    raw = _raw_factors(old_value, asof, params)
+    raw = _raw_factors(old_symbol, index, _asof_np(asof), params)
     if raw is None:
         return None
     if raw["m40"] <= 0 or raw["m20"] <= 0:
@@ -698,18 +725,16 @@ def _keep_old_candidate(
     if float(closes[-1]) < ma:
         return None
 
-    index = _pool_index(ctx, params)
     old_identity = index.identities.get(old_symbol)
     new_identity = index.identities.get(new_symbol)
     if old_identity is not None and old_identity == new_identity:
         return None  # 同一指数不算"新旧不同指数"
 
-    new_payload = ctx.panel.get(new_symbol)
-    new_value = new_payload.get("value") if new_payload else None
-    corr, overlap = _return_correlation(
-        old_value,
-        new_value,
-        asof,
+    corr, overlap = _pair_correlation(
+        index,
+        old_symbol,
+        new_symbol,
+        _asof_np(asof),
         params.keep_old_corr_window,
         params.keep_old_min_overlap,
     )
@@ -731,6 +756,38 @@ def _keep_old_candidate(
     }
 
 
+def _bond_target_info(
+    ctx: CrossSectionContext,
+    asof: str,
+    params: EtfDynamicRotationParams,
+) -> tuple[str, dict[str, Any]] | None:
+    """取国债 ETF 的当日可交易行；缺标的报错，当日不可交易告警并返回 None。"""
+    symbol = params.flat_bond_symbol
+    payload = ctx.panel.get(symbol)
+    value_df = payload.get("value") if payload else None
+    if value_df is None or value_df.empty:
+        raise ValueError(
+            f"需要面板含国债 ETF {symbol}（hold_bond_when_flat / "
+            "use_bond_for_idle_cash），但本次股票池没有它；请把它加入 "
+            "universe/symbols，或关闭对应开关。"
+        )
+    row = asof_tradeable_row(
+        value_df,
+        asof,
+        exclude_suspended=params.exclude_suspended,
+        exclude_limit=params.exclude_limit,
+        limit_pct_threshold=params.limit_pct_threshold,
+    )
+    if row is None:
+        print(
+            f"[etf_rotation_dynamic] {str(asof)[:10]} 国债 ETF {symbol} 当日不可交易",
+            file=sys.stderr,
+            flush=True,
+        )
+        return None
+    return symbol, row
+
+
 def _with_flat_bond(
     selected: list[str],
     candidates: list[dict[str, Any]],
@@ -743,30 +800,11 @@ def _with_flat_bond(
     """空仓时把目标改为国债 ETF（默认 511010），而不是留现金。"""
     if selected or not params.hold_bond_when_flat:
         return selected, candidates
-    symbol = params.flat_bond_symbol
-    payload = ctx.panel.get(symbol)
-    value_df = payload.get("value") if payload else None
-    if value_df is None or value_df.empty:
-        raise ValueError(
-            f"hold_bond_when_flat=True 需要面板含国债 ETF {symbol}，但本次股票池"
-            "没有它；请把它加入 universe/symbols，或关闭 hold_bond_when_flat。"
-        )
-    row = asof_tradeable_row(
-        value_df,
-        asof,
-        exclude_suspended=params.exclude_suspended,
-        exclude_limit=params.exclude_limit,
-        limit_pct_threshold=params.limit_pct_threshold,
-    )
-    if row is None:
-        print(
-            f"[etf_rotation_dynamic] {str(asof)[:10]} 空仓兜底未生效："
-            f"国债 ETF {symbol} 当日不可交易",
-            file=sys.stderr,
-            flush=True,
-        )
+    info = _bond_target_info(ctx, asof, params)
+    if info is None:
         ctx.cache[HOLDINGS_CACHE_KEY] = []
         return [], candidates
+    symbol, row = info
     detail = {
         "symbol": symbol,
         "name": ctx.names.get(symbol) or "国债ETF",
@@ -775,10 +813,12 @@ def _with_flat_bond(
         "score": None,
         "role": "bond_fallback",
         "reason": reason,
+        "weight": 1.0,
         "selected": True,
         "rank": len(candidates) + 1,
     }
-    ctx.cache[HOLDINGS_CACHE_KEY] = [symbol]
+    # 国债只是现金替代，不写入权益持仓缓存，避免下月公平分/惰性轮动被它干扰。
+    ctx.cache[HOLDINGS_CACHE_KEY] = []
     return [symbol], list(candidates) + [detail]
 
 
@@ -787,11 +827,11 @@ def _target_weights(
     candidates: list[dict[str, Any]],
     fair_scores: dict[str, float],
     raw_by_symbol: dict[str, dict[str, Any]],
-    ctx: CrossSectionContext,
+    index: Any,
     asof: str,
     params: EtfDynamicRotationParams,
 ) -> dict[str, float]:
-    """按 target_vol / VOL_20 计算权重，等权 1/N 为上限，余额留现金。
+    """按 target_vol / VOL_20 计算权重，等权 1/N 为上限；余额由调用方配置国债。
 
     ``target_vol = clip(0.18 + 0.06 * max(0, score - 1.5), 0.18, 0.40)``
     ``weight = min(1/N, (1/N) * target_vol / max(VOL_20, 0.05))``
@@ -812,9 +852,7 @@ def _target_weights(
             score = 0.0
         raw = raw_by_symbol.get(symbol)
         if raw is None:
-            payload = ctx.panel.get(symbol)
-            value_df = payload.get("value") if payload else None
-            raw = _raw_factors(value_df, asof, params)
+            raw = _raw_factors(symbol, index, _asof_np(asof), params)
         closes = raw["closes"] if raw is not None else np.array([])
         vol = (
             annualized_volatility(closes, params.vol_lookback)
@@ -855,8 +893,9 @@ def select_etf_dynamic_rotation(
 
     # 标准化域 = eligible_scope 中当天可交易、因子可算的标的；均值/标准差保留在
     # cache，供旧仓公平分复用。
+    index = _pool_index(ctx, params)
     stats, stat_count, raw_by_symbol = _pool_factor_stats(
-        selection, ctx, asof, params
+        selection, ctx, index, asof, params
     )
     ctx.cache[POOL_STATS_CACHE_KEY] = {
         "asof": str(asof)[:10],
@@ -871,9 +910,7 @@ def select_etf_dynamic_rotation(
     for symbol in held:
         raw = raw_by_symbol.get(symbol)
         if raw is None:
-            payload = ctx.panel.get(symbol)
-            value_df = payload.get("value") if payload else None
-            raw = _raw_factors(value_df, asof, params)
+            raw = _raw_factors(symbol, index, _asof_np(asof), params)
         if raw is None:
             continue
         fair_scores[symbol] = _composite_score(raw, stats, params)[0]
@@ -896,7 +933,7 @@ def select_etf_dynamic_rotation(
             continue
         raw = raw_by_symbol.get(symbol)
         if raw is None:
-            raw = _raw_factors(value_df, asof, params)
+            raw = _raw_factors(symbol, index, _asof_np(asof), params)
         if raw is None:
             continue
         if _absolute_filter_failure(params, raw["closes"], raw["n_bars"]):
@@ -966,6 +1003,7 @@ def select_etf_dynamic_rotation(
                     first_new,
                     asof,
                     ctx,
+                    index,
                     params,
                     stats,
                     fair_scores,
@@ -1032,9 +1070,34 @@ def select_etf_dynamic_rotation(
             }
         )
         known.add(symbol)
-    _target_weights(
-        selected, candidates, fair_scores, raw_by_symbol, ctx, asof, params
+    weights = _target_weights(
+        selected, candidates, fair_scores, raw_by_symbol, index, asof, params
     )
+
+    # 闲置资金：目标权重之和<1 的差额全部配置到国债 ETF。
+    if params.use_bond_for_idle_cash and selected:
+        residual = 1.0 - float(sum(weights.values()))
+        bond_symbol = params.flat_bond_symbol
+        if residual > 1e-9 and bond_symbol not in selected:
+            info = _bond_target_info(ctx, asof, params)
+            if info is not None:
+                bond_symbol, row = info
+                weights[bond_symbol] = residual
+                selected.append(bond_symbol)
+                candidates.append(
+                    {
+                        "symbol": bond_symbol,
+                        "name": ctx.names.get(bond_symbol) or "国债ETF",
+                        "asof": str(asof)[:10],
+                        "close": float(row.get("close")),
+                        "score": None,
+                        "role": "bond_idle_cash",
+                        "reason": "idle_cash",
+                        "weight": residual,
+                        "selected": True,
+                        "rank": len(candidates) + 1,
+                    }
+                )
 
     selected_set = set(selected)
     for cand in candidates:
@@ -1080,7 +1143,7 @@ STRATEGY = CrossSectionStrategySpec(
         "20 日年化波动≤40%、近 10 日涨幅≤10%、综合分>0，选出后再过 RSRS(18,120)>-0.5 "
         "门控，不达标空仓（数据不足放行）；月初新目标与旧仓不同指数但高度相关、"
         "旧仓仍健康且公平分不落后时保持旧仓；空仓时目标改为国债 ETF 511010；"
-        "仓位按 target_vol/VOL_20 缩放、以等权为上限，差额留现金。"
+        "仓位按 target_vol/VOL_20 缩放、以等权为上限；空仓和闲置资金都买入国债 ETF 511010。"
     ),
     params_model=EtfDynamicRotationParams,
     select=select_etf_dynamic_rotation,
