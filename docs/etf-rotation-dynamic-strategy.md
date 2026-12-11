@@ -269,6 +269,17 @@ score = Z(M40) − 0.1 × Z(M20) − 0.1 × Z(LOG(5日均额/10日均额))
 `role=keep_old`、`replaced=<新目标>`、`corr_new`、`overlap_days`、`ma40`。
 旧仓不受 RSRS 门控约束（该规则的条件独立于 RSRS）。
 
+### 2.5 空仓兜底：持有国债 ETF
+
+所有买入路径都为空时（动态池为空、无候选、候选全被过滤、RSRS 全否决），
+目标持仓改为国债 ETF（默认 `511010`），而不是留现金：
+
+- `hold_bond_when_flat=true`（默认）启用；
+- `flat_bond_symbol` 默认 `511010`；
+- 诊断行标 `role=bond_fallback`、`reason`；
+- 若该 ETF 不在面板中会报错；当日停牌/涨跌停则告警并留现金；
+- 买入后写入当前持仓缓存，下个月若仍空仓会继续持有它。
+
 ## 3. 可选登记表（历史档案）
 
 默认读取 `backend/config/etf_asset_registry.json`；文件不存在时仅用名称规则。
@@ -324,6 +335,8 @@ score = Z(M40) − 0.1 × Z(M20) − 0.1 × Z(LOG(5日均额/10日均额))
 | `keep_old_corr_threshold` | 0.9 | 新旧收益相关性阈值 |
 | `keep_old_score_gap` | 0.5 | 旧仓公平分允许落后第一名的分差 |
 | `keep_old_ma_days` | 40 | 旧仓收盘价比较的均线窗口 |
+| `hold_bond_when_flat` | true | 空仓时持有国债 ETF |
+| `flat_bond_symbol` | 511010 | 空仓兜底国债 ETF 代码 |
 | `pool_min_listing_days` | 182 | 上市时长门槛（自然日） |
 | `pool_amount_window_days` | 120 | 流动性窗口（交易日） |
 | `pool_min_positive_days` | 60 | 窗口内最少正成交额日数 |

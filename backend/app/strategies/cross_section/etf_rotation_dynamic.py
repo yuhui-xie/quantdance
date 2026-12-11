@@ -26,7 +26,9 @@
    不顺位递补（top_n=1 时即空仓）；数据不足（None）放行；
 7. **月初保持旧仓**：新目标非现金且与旧仓不同指数时，若旧仓 M40/M20>0、
    收盘≥MA40、未过滤公平分≥第一名-0.5、新旧 120 日收益相关≥0.9（重叠≥60 日），
-   则保持旧仓，不轮动到新目标。
+   则保持旧仓，不轮动到新目标；
+8. **空仓兜底**：所有买入路径为空时，目标持仓改为国债 ETF（默认 511010），
+   而不是留现金。
 
 选池接口返回 ``(eligible_scope, representative_pool)``：前者是尚未身份去重/聚类的
 合格范围，后者是最终代表池；前者同时作为标准化全域。每个自然月第一次调用时以
@@ -199,6 +201,18 @@ class EtfDynamicRotationParams(DecisionFrequencyParams):
     )
     keep_old_ma_days: int = Field(
         40, ge=2, le=504, description="旧仓收盘价比较的均线窗口（MA40）"
+    )
+
+    # ---- 空仓兜底：持有国债 ETF ----
+    hold_bond_when_flat: bool = Field(
+        True,
+        description=(
+            "空仓（无候选/全部被过滤/RSRS 全否决）时，目标持仓改为国债 ETF"
+            "（默认 511010），而不是留现金。"
+        ),
+    )
+    flat_bond_symbol: str = Field(
+        "511010", description="空仓兜底使用的国债 ETF 代码"
     )
 
     # ---- 动态池 ----
@@ -715,6 +729,57 @@ def _keep_old_candidate(
     }
 
 
+def _with_flat_bond(
+    selected: list[str],
+    candidates: list[dict[str, Any]],
+    asof: str,
+    ctx: CrossSectionContext,
+    params: EtfDynamicRotationParams,
+    *,
+    reason: str,
+) -> tuple[list[str], list[dict[str, Any]]]:
+    """空仓时把目标改为国债 ETF（默认 511010），而不是留现金。"""
+    if selected or not params.hold_bond_when_flat:
+        return selected, candidates
+    symbol = params.flat_bond_symbol
+    payload = ctx.panel.get(symbol)
+    value_df = payload.get("value") if payload else None
+    if value_df is None or value_df.empty:
+        raise ValueError(
+            f"hold_bond_when_flat=True 需要面板含国债 ETF {symbol}，但本次股票池"
+            "没有它；请把它加入 universe/symbols，或关闭 hold_bond_when_flat。"
+        )
+    row = asof_tradeable_row(
+        value_df,
+        asof,
+        exclude_suspended=params.exclude_suspended,
+        exclude_limit=params.exclude_limit,
+        limit_pct_threshold=params.limit_pct_threshold,
+    )
+    if row is None:
+        print(
+            f"[etf_rotation_dynamic] {str(asof)[:10]} 空仓兜底未生效："
+            f"国债 ETF {symbol} 当日不可交易",
+            file=sys.stderr,
+            flush=True,
+        )
+        ctx.cache[HOLDINGS_CACHE_KEY] = []
+        return [], candidates
+    detail = {
+        "symbol": symbol,
+        "name": ctx.names.get(symbol) or "国债ETF",
+        "asof": str(asof)[:10],
+        "close": float(row.get("close")),
+        "score": None,
+        "role": "bond_fallback",
+        "reason": reason,
+        "selected": True,
+        "rank": len(candidates) + 1,
+    }
+    ctx.cache[HOLDINGS_CACHE_KEY] = [symbol]
+    return [symbol], list(candidates) + [detail]
+
+
 def select_etf_dynamic_rotation(
     asof: str,
     ctx: CrossSectionContext,
@@ -726,8 +791,9 @@ def select_etf_dynamic_rotation(
     # 空池也登记：这正是调参时最需要看到的"该日为何无标的可买"。
     record_decision_pool(ctx, asof, pool, source="dynamic_pool")
     if not pool:
-        ctx.cache[HOLDINGS_CACHE_KEY] = []
-        return [], []
+        return _with_flat_bond(
+            [], [], asof, ctx, params, reason="empty_pool"
+        )
 
     # 标准化域 = eligible_scope 中当天可交易、因子可算的标的；均值/标准差保留在
     # cache，供旧仓公平分复用。
@@ -797,8 +863,9 @@ def select_etf_dynamic_rotation(
         )
 
     if not candidates:
-        ctx.cache[HOLDINGS_CACHE_KEY] = []
-        return [], []
+        return _with_flat_bond(
+            [], [], asof, ctx, params, reason="no_candidates"
+        )
 
     candidates.sort(key=lambda item: (-item["score"], item["symbol"]))
     for idx, cand in enumerate(candidates):
@@ -885,6 +952,12 @@ def select_etf_dynamic_rotation(
                     }
                 )
 
+    # 所有买入路径都为空（RSRS 全否决等）时，空仓目标改为国债 ETF。
+    if not selected:
+        selected, candidates = _with_flat_bond(
+            selected, candidates, asof, ctx, params, reason="flat_after_gates"
+        )
+
     selected_set = set(selected)
     for cand in candidates:
         cand["selected"] = cand["symbol"] in selected_set
@@ -928,7 +1001,7 @@ STRATEGY = CrossSectionStrategySpec(
         "Z(M40)−0.1Z(M20)−0.1Z(LOG 5/10 日成交均额比) 选 top-N；叠加 40 日原始斜率>0、"
         "20 日年化波动≤40%、近 10 日涨幅≤10%、综合分>0，选出后再过 RSRS(18,120)>-0.5 "
         "门控，不达标空仓（数据不足放行）；月初新目标与旧仓不同指数但高度相关、"
-        "旧仓仍健康且公平分不落后时保持旧仓。"
+        "旧仓仍健康且公平分不落后时保持旧仓；空仓时目标改为国债 ETF 511010。"
     ),
     params_model=EtfDynamicRotationParams,
     select=select_etf_dynamic_rotation,

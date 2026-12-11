@@ -44,6 +44,8 @@
     "keep_old_corr_threshold": 0.9,
     "keep_old_score_gap": 0.5,
     "keep_old_ma_days": 40,
+    "hold_bond_when_flat": true,
+    "flat_bond_symbol": "511010",
     "pool_min_listing_days": 182,
     "pool_amount_window_days": 120,
     "pool_min_positive_days": 60,
