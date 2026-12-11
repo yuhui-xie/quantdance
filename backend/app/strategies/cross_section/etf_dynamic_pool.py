@@ -9,7 +9,7 @@
      ``min_positive_days``（60）；
    - 上述窗口内正成交额的日均值 ≥ ``min_avg_amount``（默认 500 万元）。
 2. **资产分类**：排除跨境 / 固收（债券、货币、现金管理）/ 期货商品 / REITs，
-   保留境内权益（宽基、行业、主题）与黄金类产品。分类优先级：
+   保留境内权益（宽基、行业、主题）、黄金，以及明确放行的纳指100 / 标普500。分类优先级：
    可选登记表（``config/etf_asset_registry.json``）→ 交易所官方目录
    （SSE ``subClass`` / SZSE ``投资类别``，见
    :mod:`app.data_sources.exchange_etf_metadata`）→ 名称关键词。
@@ -51,23 +51,39 @@ from app.data_sources.exchange_etf_metadata import ExchangeEtfRecord
 
 ASSET_EQUITY = "equity"
 ASSET_GOLD = "gold"
+# 明确放行的两只美股宽基：纳指100、标普500（其余跨境仍排除）。
+ASSET_US_NASDAQ100 = "us_nasdaq100"
+ASSET_US_SP500 = "us_sp500"
 ASSET_EXCLUDED_CROSS_BORDER = "excluded_cross_border"
 ASSET_EXCLUDED_FIXED_INCOME = "excluded_fixed_income"
 ASSET_EXCLUDED_FUTURES = "excluded_futures"
 ASSET_EXCLUDED_REIT = "excluded_reit"
 ASSET_EXCLUDED_OTHER = "excluded_other"
 
-KEEP_ASSET_CLASSES = frozenset({ASSET_EQUITY, ASSET_GOLD})
+KEEP_ASSET_CLASSES = frozenset(
+    {ASSET_EQUITY, ASSET_GOLD, ASSET_US_NASDAQ100, ASSET_US_SP500}
+)
 ALL_ASSET_CLASSES = frozenset(
     {
         ASSET_EQUITY,
         ASSET_GOLD,
+        ASSET_US_NASDAQ100,
+        ASSET_US_SP500,
         ASSET_EXCLUDED_CROSS_BORDER,
         ASSET_EXCLUDED_FIXED_INCOME,
         ASSET_EXCLUDED_FUTURES,
         ASSET_EXCLUDED_REIT,
         ASSET_EXCLUDED_OTHER,
     }
+)
+
+# 纳指100/标普500的官方指数代码（含不同交易所的写法）。
+_NASDAQ100_CODES = frozenset({"NDX", "NDX100"})
+_SP500_CODES = frozenset({"SPX", "SP500", "SPX500"})
+# 标普500 子行业词：名称兜底时排除，避免把"标普500消费"等当成宽基。
+_SP500_SECTOR_TOKENS = (
+    "消费", "信息", "医药", "能源", "金融", "工业", "科技", "红利",
+    "油气", "生物", "材料", "通信", "公用", "地产", "可选", "主要",
 )
 
 # 交易所官方分类 -> 本模块资产类别。
@@ -151,6 +167,39 @@ def _norm_text(name: str | None) -> str:
         chr(ord(ch) - 0xFEE0) if "！" <= ch <= "～" else ch for ch in text
     )
     return text.upper()
+
+
+def _allowed_us_class(
+    name: str | None,
+    official: ExchangeEtfRecord | None,
+) -> str | None:
+    """纳指100 / 标普500 放行；其余纳指/标普系列仍按跨境排除。
+
+    有官方指数代码时只认代码：NDX/NDX100 → 纳指100，SPX/SP500 → 标普500。
+    这样"纳指科技(NDXTMC)""标普500消费(SP5CSSUP)"等子行业不会被误放行；
+    只有官方缺代码时才退回名称匹配。
+    """
+    code = ""
+    if official is not None:
+        code = (official.tracking_index_code or "").upper()
+        if code in _NASDAQ100_CODES:
+            return ASSET_US_NASDAQ100
+        if code in _SP500_CODES:
+            return ASSET_US_SP500
+        if code:
+            return None
+
+    texts = _norm_text(name)
+    if official is not None:
+        texts += "|" + _norm_text(official.tracking_index_name)
+    if "纳斯达克100" in texts or "纳指100" in texts:
+        return ASSET_US_NASDAQ100
+    if "标准普尔500" in texts or "标普500" in texts:
+        # 名称兜底时排除"标普500消费/科技/红利…"等子行业指数（官方有代码时
+        # 已在上方按 SPX 精确判断，不受此影响）。
+        if not any(token in texts for token in _SP500_SECTOR_TOKENS):
+            return ASSET_US_SP500
+    return None
 
 
 def _is_a_share_text(n: str) -> bool:
@@ -273,6 +322,11 @@ def classify_etf_asset(
         if override:
             return override
 
+    # 明确放行的两只美股宽基；必须在跨境排除之前。
+    allowed_us = _allowed_us_class(name, official)
+    if allowed_us is not None:
+        return allowed_us
+
     # 跟踪指数名称是跨境判定的重要旁证：深市不少"中证沪港深…"产品的
     # ETF 短名不含跨境词，只有指数名称能识别出来。
     if official is not None and _is_cross_border(official.tracking_index_name):
@@ -351,6 +405,15 @@ _IDENTITY_SYNONYMS: dict[str, str] = {
     "中证500指数": "中证500",
     "沪深300指数": "沪深300",
     "上证50指数": "上证50",
+}
+
+# 同一标的指数在不同交易所/数据源的代码写法归一（用于放宽后的美股宽基去重）。
+_IDENTITY_CODE_ALIASES: dict[str, str] = {
+    "NDX": "US_NDX100",
+    "NDX100": "US_NDX100",
+    "SPX": "US_SPX500",
+    "SP500": "US_SPX500",
+    "SPX500": "US_SPX500",
 }
 
 _PAREN_RE = re.compile(r"[（(].*?[）)]")
@@ -434,7 +497,8 @@ def tracking_identity(
             base = clean_etf_name(mapped) or str(mapped).strip()
     if not base and official is not None:
         if official.tracking_index_code:
-            base = official.tracking_index_code
+            code = official.tracking_index_code.strip()
+            base = _IDENTITY_CODE_ALIASES.get(code.upper(), code)
         elif official.tracking_index_name:
             base = clean_etf_name(official.tracking_index_name)
     if not base:
@@ -550,7 +614,7 @@ class EtfPoolSelection(NamedTuple):
 class EtfDynamicPoolIndex:
     """``panel`` 的一次性预计算索引；只存 ndarray，不持有 DataFrame。
 
-    只收录**资产分类保留**（境内权益/黄金）的标的——被排除的跨境/固收/期货/REIT
+    只收录**资产分类保留**（境内权益/黄金/纳指100/标普500）的标的——被排除的跨境/固收/期货/REIT
     不进入索引，省掉每个决策日的重复判定。各数组按 symbol 对齐：
     ``dates``/``amounts`` 同长且按交易日升序去重；``pct_dates``/``pct_values``
     只含 ``pct_change`` 非缺失的交易日（已 /100 转小数）。

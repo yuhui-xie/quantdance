@@ -6,7 +6,8 @@
     "159915": "创业板"
   },
   "asset_class": {
-    "513100": "excluded_cross_border",
+    "513100": "us_nasdaq100",
+    "513500": "us_sp500",
     "511010": "excluded_fixed_income",
     "159985": "excluded_futures"
   },
