@@ -40,7 +40,7 @@ from app.factors.screen_factors import (
     volatility_factor,
     volume_ratio_factor,
 )
-from app.factors.trend import sma_last, trend_ma
+from app.factors.trend import sma_last, trend_ma, wilder_rsi
 from app.factors.volume_flow import obv, vpt, vpt_factor, vpt_slope_factor
 
 __all__ = [
@@ -82,5 +82,6 @@ __all__ = [
     "vpt",
     "vpt_factor",
     "vpt_slope_factor",
+    "wilder_rsi",
     "zscore",
 ]
