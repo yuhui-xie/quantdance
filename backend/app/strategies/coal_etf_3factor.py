@@ -1,8 +1,7 @@
-"""煤炭 ETF 日线三因子策略：Wilder RSI(9) + BIAS(40) + MFI(7)，各占 1/3 仓位。
+"""煤炭 ETF 日线三因子策略：Wilder RSI(9) + BIAS(40) + MFI(7)，统一总账户各占 1/3。
 
-策略把账户均分为三份**独立子仓位**（各 ``initial_cash / 3``），三路因子各自
-全仓进出自己那份，互不共享、互不递补；任一天的总仓位 = 当前处于多头状态的
-因子路数 × 1/3（0 / 1/3 / 2/3 / 1）：
+三路因子各对应总账户的 1/3 目标仓位，**共享同一个总账户**：任一天目标持仓比例
+= 当前处于多头状态的因子路数 / 3（0 / 1/3 / 2/3 / 1）：
 
 - **RSI 路**（Wilder RSI(9)）：``RSI ≤ 35`` 建仓，``RSI ≥ 70`` 清仓；
 - **BIAS 路**（BIAS(40) = (close/MA40 − 1) × 100%）：``BIAS < -3%`` 建仓，
@@ -12,8 +11,9 @@
 状态型语义：进入阈值与退出阈值之间保持当前持仓状态不变；指标暖机期为 NaN 时
 不触发、维持原状态。
 
-**T+1 开盘成交**：收盘后按当日指标更新三路目标状态，下一交易日**开盘价**执行
-该路 sleeve 的全仓买入/卖出，当日权益按收盘价估值。不存在未来函数。
+**T+1 开盘成交与再平衡**：收盘后按当日指标更新三路目标状态，下一交易日**开盘价**
+按「目标持仓市值 = 多头路数 / 3 × 当时总权益」统一再平衡整个账户（买入或卖出
+与当前持仓市值的差额），当日权益按收盘价估值。不存在未来函数。
 
 示例：
 
@@ -36,7 +36,7 @@ from app.factors.money_flow import money_flow_index
 from app.factors.trend import wilder_rsi
 from app.strategies.base import BaseBacktestParams, StrategySpec
 
-# 三路因子，各占 1/3 仓位
+# 三路因子，各占统一总账户的 1/3
 LEG_COUNT = 3
 LEG_NAMES = ("rsi", "bias", "mfi")
 
@@ -150,7 +150,7 @@ def _compute_signals(
     """返回 (执行日信号, 指标 overlay, 目标状态矩阵)。
 
     信号为 T+1 平移后、三路总仓位方向变化的净事件：仓位路数增加记 1、
-    减少记 -1、不变记 0（1/3 仓位细节由 ``_run`` 的独立 sleeve 执行器承载）。
+    减少记 -1、不变记 0（1/3 仓位细节由 ``_run`` 的统一账户再平衡执行器承载）。
     """
     indicators = _compute_indicators(df, params)
     targets = _leg_targets(indicators, params)
@@ -172,7 +172,7 @@ def _run(
     base: BaseBacktestParams,
     params: CoalEtf3FactorParams,
 ) -> BacktestResult:
-    """T+1 开盘成交、三路独立 1/3 sleeve 的执行器。"""
+    """T+1 开盘成交、统一总账户按「多头路数/3」再平衡的执行器。"""
     if not {"open", "high", "low", "close", "volume"}.issubset(df.columns):
         raise ValueError("OHLCV 列不完整")
 
@@ -185,64 +185,77 @@ def _run(
     dates = [d.isoformat() if hasattr(d, "isoformat") else str(d) for d in df.index]
     n = len(close)
 
-    sleeve_cash_init = float(base.initial_cash) / LEG_COUNT
-    cash = [sleeve_cash_init] * LEG_COUNT
-    shares = [0.0] * LEG_COUNT
-    buy_cost = [0.0] * LEG_COUNT  # 当前持仓该 sleeve 投入的资金（含手续费）
+    cash = float(base.initial_cash)
+    shares = 0.0
+    avg_cost = 0.0  # 持仓每股平均成本（用于回合盈亏统计）
     pnls: list[float] = []
     trades: list[dict[str, Any]] = []
     equity_curve: list[float] = []
     position_curve: list[float] = []
     executed = np.zeros(n, dtype=np.int8)
+    prev_targets = np.zeros(LEG_COUNT, dtype=bool)
 
     for i in range(n):
-        # 1) 今日开盘执行昨日收盘生成的三路目标状态。
-        if i > 0:
-            prev_total = sum(1 for k in range(LEG_COUNT) if shares[k] > 0)
-            for k in range(LEG_COUNT):
-                target_on = bool(targets[i - 1, k])
-                if target_on and shares[k] <= 0 and cash[k] > 0:
-                    spend = cash[k]
-                    new_shares = spend * (1.0 - base.commission) / open_a[i]
-                    trades.append(
-                        {
-                            "date": dates[i],
-                            "leg": LEG_NAMES[k],
-                            "side": "buy",
-                            "price": float(open_a[i]),
-                            "shares": float(new_shares),
-                            "cash_after": 0.0,
-                        }
-                    )
-                    shares[k] = new_shares
-                    buy_cost[k] = spend
-                    cash[k] = 0.0
-                elif not target_on and shares[k] > 0:
-                    proceeds = shares[k] * open_a[i] * (1.0 - base.commission)
-                    trades.append(
-                        {
-                            "date": dates[i],
-                            "leg": LEG_NAMES[k],
-                            "side": "sell",
-                            "price": float(open_a[i]),
-                            "shares": float(shares[k]),
-                            "cash_after": float(proceeds),
-                        }
-                    )
-                    pnls.append(float(proceeds - buy_cost[k]))
-                    cash[k] = proceeds
-                    shares[k] = 0.0
-                    buy_cost[k] = 0.0
-            cur_total = sum(1 for k in range(LEG_COUNT) if shares[k] > 0)
-            if cur_total > prev_total:
+        # 1) 今日开盘执行昨日收盘生成的三路目标状态；目标状态有变化时统一再平衡。
+        if i > 0 and not np.array_equal(targets[i - 1], prev_targets):
+            desired = targets[i - 1]
+            prev_count = int(prev_targets.sum())
+            cur_count = int(desired.sum())
+            equity_open = cash + shares * open_a[i]
+            target_value = cur_count / LEG_COUNT * equity_open
+            current_value = shares * open_a[i]
+            delta = target_value - current_value
+
+            if delta > 1e-12 and cash > 0:
+                spend = min(delta, cash)
+                new_shares = spend * (1.0 - base.commission) / open_a[i]
+                trades.append(
+                    {
+                        "date": dates[i],
+                        "active_legs": cur_count,
+                        "side": "buy",
+                        "price": float(open_a[i]),
+                        "shares": float(new_shares),
+                        "cash_after": float(cash - spend),
+                    }
+                )
+                avg_cost = (
+                    (avg_cost * shares + spend) / (shares + new_shares)
+                    if shares + new_shares > 0
+                    else 0.0
+                )
+                shares += new_shares
+                cash -= spend
+            elif delta < -1e-12 and shares > 0:
+                sell_shares = min(shares, -delta / open_a[i])
+                proceeds = sell_shares * open_a[i] * (1.0 - base.commission)
+                trades.append(
+                    {
+                        "date": dates[i],
+                        "active_legs": cur_count,
+                        "side": "sell",
+                        "price": float(open_a[i]),
+                        "shares": float(sell_shares),
+                        "cash_after": float(cash + proceeds),
+                    }
+                )
+                pnls.append(float((open_a[i] * (1.0 - base.commission) - avg_cost) * sell_shares))
+                shares -= sell_shares
+                cash += proceeds
+                if shares <= 1e-12:
+                    shares = 0.0
+                    avg_cost = 0.0
+
+            if cur_count > prev_count:
                 executed[i] = 1
-            elif cur_total < prev_total:
+            elif cur_count < prev_count:
                 executed[i] = -1
+            prev_targets = desired
 
         # 2) 收盘按当前持仓估值。
-        total_value = sum(cash) + sum(shares) * close[i]
+        total_value = cash + shares * close[i]
         equity_curve.append(float(total_value))
-        invested = sum(shares) * close[i]
+        invested = shares * close[i]
         position_curve.append(float(invested / total_value) if total_value > 0 else 0.0)
 
     eq_arr = np.array(equity_curve, dtype=float)
@@ -302,8 +315,8 @@ STRATEGY = StrategySpec(
     name="煤炭ETF 三因子（RSI+BIAS+MFI）",
     description=(
         "Wilder RSI(9)（≤35 建仓 / ≥70 清仓）、BIAS(40)（<-3% 建仓 / ≥+8% 清仓）、"
-        "MFI(7)（≤30 建仓 / ≥80 清仓）三路独立子仓位各占 1/3，状态型阈值，"
-        "收盘生成信号、T+1 开盘成交；默认标的 515220 煤炭ETF。"
+        "MFI(7)（≤30 建仓 / ≥80 清仓）三路各占统一总账户 1/3，状态型阈值，"
+        "收盘生成信号、T+1 开盘按「多头路数/3」统一再平衡；默认标的 515220 煤炭ETF。"
     ),
     params_model=CoalEtf3FactorParams,
     min_bars=_min_bars,
